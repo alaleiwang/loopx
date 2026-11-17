@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Callable, Mapping, Sequence
 import json
 import time
 from pathlib import Path
@@ -232,3 +233,78 @@ def run_goal_closeout(
             }
         )
     return result
+
+
+def run_retired_goal_closeouts(
+    *,
+    runtime_root: Path,
+    retired_goals: Sequence[Mapping[str, object]],
+    resolve_state_file: Callable[[Mapping[str, object]], Path | None],
+) -> list[dict[str, object]]:
+    """Run best-effort retire hooks after goals leave the global registry."""
+
+    closeouts: list[dict[str, object]] = []
+    for retired_goal in retired_goals:
+        goal_id = str(retired_goal.get("id") or "").strip()
+        if not goal_id:
+            continue
+        unconfigured: dict[str, object] = {
+            "schema_version": GOAL_CLOSEOUT_LEDGER_SCHEMA_VERSION,
+            "goal_id": goal_id,
+            "trigger": "retire-global-goal",
+            "terminal_reason": "retired",
+            "status": "not_configured",
+            "ledger_recorded": False,
+        }
+        try:
+            try:
+                validate_goal_id_path_segment(goal_id)
+            except ValueError:
+                closeouts.append(
+                    dict(
+                        run_goal_closeout(
+                            runtime_root=runtime_root,
+                            goal_id=goal_id,
+                            repo=None,
+                            state_file=None,
+                            terminal_reason="retired",
+                            trigger="retire-global-goal",
+                        )
+                    )
+                )
+                continue
+            configuration, configuration_error = goal_closeout_configuration(runtime_root)
+            if configuration_error is None and not (configuration or {}).get("command"):
+                closeouts.append(unconfigured)
+                continue
+            state_file = resolve_state_file(retired_goal)
+            if state_file is None:
+                state_file = runtime_root / "goals" / goal_id / "ACTIVE_GOAL_STATE.md"
+            goal_runtime_dir = runtime_root / "goals" / goal_id
+            repo = retired_goal.get("repo")
+            closeouts.append(
+                dict(
+                    run_goal_closeout(
+                        runtime_root=runtime_root,
+                        goal_id=goal_id,
+                        repo=str(repo) if repo else None,
+                        state_file=str(state_file),
+                        terminal_reason="retired",
+                        trigger="retire-global-goal",
+                        ledger_dir=(
+                            goal_runtime_dir
+                            if goal_runtime_dir.is_dir()
+                            else runtime_root / "closeout" / goal_id
+                        ),
+                    )
+                )
+            )
+        except Exception as exc:  # the terminal command already finished
+            closeouts.append(
+                {
+                    **unconfigured,
+                    "status": "preparation_error",
+                    "error": f"{type(exc).__name__}: {exc}",
+                }
+            )
+    return closeouts
