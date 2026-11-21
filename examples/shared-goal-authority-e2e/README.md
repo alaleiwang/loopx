@@ -28,7 +28,6 @@ The standalone ladder always runs every selected row.
 | `s0.native_sqlite_conformance` | 0 | `store_direct` | deterministic | The current `SqliteAuthorityStore` passes the same complete conformance contract against real SQLite files. |
 | `s1.cli_document_decodes_through_ts_store` | 1 | `real_cli` | deterministic | Public CLI bootstrap creates canonical File authority. Todo add, lease acquire, and Todo update commit at cursors 2 through 4. An independent TypeScript process reads the four ordered transactions and the first business receipt from `runtime/authority/file-v0`. |
 | `s2a.nokv_live_qualification` | 2a | `store_direct` | `env:nokv_authority` | The NoKV candidate passes the live single-node qualification with SDK `0.11.1`, API `1`, and both stale-incarnation fence checks. |
-| `s2b.postgresql_conformance_live` | 2b | `store_direct` | `env:postgresql` | The PostgreSQL candidate passes the provider integration suite with at least nine TAP passes and no failures or skips. |
 
 Stage 1 checks the complete public path. It applies File creation defaults,
 bootstraps a new Goal, configures its registered agents, performs three
@@ -85,7 +84,6 @@ qualified.
 | Gate | Required input | Unverified result |
 | --- | --- | --- |
 | `deterministic` | Node.js on `PATH` for native execution and readback | `node_missing` |
-| `env:postgresql` | `LOOPX_TEST_POSTGRES_URL` and the installed `pg` package | `postgres_url_missing`, `pg_dependency_missing`, or `node_missing` |
 | `env:nokv_authority` | `LOOPX_NOKV_AUTHORITY_LIVE=1`, absolute config and Python paths, an existing workbench, and Node.js | A specific missing-input or disabled-live reason |
 
 The NoKV probe creates a fresh tenant and Goal in the selected workbench.

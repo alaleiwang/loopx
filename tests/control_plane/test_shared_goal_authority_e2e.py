@@ -19,13 +19,11 @@ from loopx.control_plane.testing import authority_e2e_ladder as ladder
 
 
 LIVE_ENVIRONMENT_VARIABLES = (
-    ladder.POSTGRES_URL_VARIABLE,
     ladder.NOKV_AUTHORITY_LIVE_FLAG,
     *ladder.NOKV_AUTHORITY_VARIABLES,
 )
 GATED_ROW_IDS = (
     "s2a.nokv_live_qualification",
-    "s2b.postgresql_conformance_live",
 )
 LOCAL_FILE_ROW_ID = "s0.native_file_conformance"
 FULL_LADDER_VARIABLE = "LOOPX_LADDER_FULL"
@@ -74,7 +72,7 @@ def test_registry_vocabulary_and_pending_rows_are_declared_not_claimed() -> None
     assert len(set(row_ids)) == len(row_ids)
     assert set(row_ids).isdisjoint(pending_ids)
     assert pending_ids == []
-    assert {row.stage for row in ladder.LADDER_ROWS} == {"0", "1", "2a", "2b"}
+    assert {row.stage for row in ladder.LADDER_ROWS} == {"0", "1", "2a"}
     assert all(row.gate in ladder.GATES for row in ladder.LADDER_ROWS)
     assert all(row.product_path in ladder.PRODUCT_PATHS for row in ladder.LADDER_ROWS)
     with pytest.raises(ValueError):
@@ -107,15 +105,14 @@ def test_main_never_reports_green_while_unverified(
     assert report["summary"] == {
         "pass": 0,
         "fail": 0,
-        "unverified": 2,
+        "unverified": 1,
         "pending": 0,
-        "executed": 2,
+        "executed": 1,
         "privacy_violations": 0,
     }
     assert {row["status"] for row in report["rows"]} == {"unverified"}
     assert {row["reason_code"] for row in report["rows"]} == {
         "nokv_authority_env_missing",
-        "postgres_url_missing",
     }
     assert report["exit_policy"] == {
         "allow_unverified": False,
@@ -123,7 +120,6 @@ def test_main_never_reports_green_while_unverified(
         "exit_code": 1,
         "rule": ladder.EXIT_POLICY_RULE,
     }
-    assert report["bindings"]["postgres_url_sha256_prefix"] is None
     assert report["bindings"]["nokv_client_config_sha256"] is None
     assert report["bindings"]["loopx_commit"] is None or len(report["bindings"]["loopx_commit"]) == 40
     captured = capsys.readouterr()
@@ -131,7 +127,7 @@ def test_main_never_reports_green_while_unverified(
 
     assert ladder.main([*argv, "--allow-unverified"]) == 0
     relaxed = json.loads(report_path.read_text(encoding="utf-8"))
-    assert relaxed["summary"]["unverified"] == 2
+    assert relaxed["summary"]["unverified"] == 1
     assert relaxed["exit_policy"]["allow_unverified"] is True
     assert relaxed["exit_policy"]["exit_code"] == 0
     capsys.readouterr()
