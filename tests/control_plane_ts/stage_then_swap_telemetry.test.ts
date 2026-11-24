@@ -3,6 +3,8 @@ import test from 'node:test';
 
 import {
   buildAntiWhitewashingReceiptHeader,
+  computeQuietTurnStateDigest,
+  evaluateEpochPrefetchPromptGate,
   evaluateEpochPrefetchSwap,
   evaluateQuietTurn,
   planStageThenSwapPrefetch,
@@ -518,4 +520,121 @@ test("Quiet-Turn enforces canonical work_contract and legacy turn_envelope prece
   });
   assert.equal(emptyContract.skipped, false);
   assert.equal(emptyContract.quiet_noop_allowed, false);
+});
+
+test("STAGE-THEN-SWAP-NET-SAVINGS token & cold-prefill gate rejects byte-shrink token-growth counterfactuals", () => {
+  const tokenizer = {name: "tiktoken", version: "0.12.0", encoding: "o200k_base"};
+
+  // 1. Exact counterfactual: prompt UTF-8 bytes shrink (25,534 -> 23,182 B) while tokens grow (5,434 -> 5,878).
+  const tokenGrowth = evaluateEpochPrefetchPromptGate({
+    has_inline_exploratory: true,
+    replace_exploratory_context: true,
+    rendered_prompt_baseline_bytes: 25_534,
+    rendered_prompt_delivered_bytes: 23_182,
+    rendered_prompt_baseline_tokens: 5_434,
+    rendered_prompt_delivered_tokens: 5_878,
+    potential_bytes_saved: 2_352,
+    tokenizer,
+  });
+  assert.equal(tokenGrowth.operator, "KeepRaw");
+  assert.equal(tokenGrowth.fallback_reason, "negative_net_savings");
+  assert.equal(tokenGrowth.bytes_saved, 0);
+  assert.equal(tokenGrowth.round_trips_saved, 0);
+  assert.equal(tokenGrowth.net_savings_tokens, -444);
+
+  // 2. Small raw token savings (+100) that fail cold-prefill amortization on 5,400-token prompt -> KeepRaw.
+  const failsColdPrefill = evaluateEpochPrefetchPromptGate({
+    has_inline_exploratory: true,
+    replace_exploratory_context: true,
+    rendered_prompt_baseline_bytes: 26_000,
+    rendered_prompt_delivered_bytes: 23_500,
+    rendered_prompt_baseline_tokens: 5_500,
+    rendered_prompt_delivered_tokens: 5_400,
+    potential_bytes_saved: 2_500,
+    tokenizer,
+  });
+  assert.equal(failsColdPrefill.operator, "KeepRaw");
+  assert.equal(failsColdPrefill.fallback_reason, "negative_net_savings");
+  assert.equal(failsColdPrefill.net_savings_tokens, 100);
+  assert.equal(failsColdPrefill.cold_prefill_amortization_tokens, 270);
+  assert.equal(failsColdPrefill.amortized_net_savings_tokens, -170);
+
+  // 3. Missing tokenizer provenance / token counts fail closed to KeepRaw.
+  const missingTokens = evaluateEpochPrefetchSwap({
+    epoch_prefetch: {enabled: true, prefetch_command: ["cat", "summary.txt"]},
+    context_epoch: "epoch-tok-missing",
+    baseline_bytes: 8_192,
+    exit_code: 0,
+    prefetched_output: "short",
+    require_token_gate: true,
+  });
+  assert.equal(missingTokens.operator, "KeepRaw");
+  assert.equal(missingTokens.fallback_reason, "token_estimation_unavailable");
+
+  // 4. Genuine net token savings clearing cold-prefill amortization + min_net_savings_tokens commits EpochReset.
+  const genuineSavings = evaluateEpochPrefetchPromptGate({
+    has_inline_exploratory: true,
+    replace_exploratory_context: true,
+    rendered_prompt_baseline_bytes: 28_000,
+    rendered_prompt_delivered_bytes: 22_000,
+    rendered_prompt_baseline_tokens: 6_800,
+    rendered_prompt_delivered_tokens: 5_100,
+    potential_bytes_saved: 6_000,
+    tokenizer,
+  });
+  assert.equal(genuineSavings.operator, "EpochReset");
+  assert.equal(genuineSavings.status, "committed");
+  assert.equal(genuineSavings.bytes_saved, 6_000);
+  assert.equal(genuineSavings.net_savings_tokens, 1_700);
+  assert.equal(genuineSavings.cold_prefill_amortization_tokens, 255);
+  assert.equal(genuineSavings.amortized_net_savings_tokens, 1_445);
+  assert.equal(genuineSavings.round_trips_saved, 1);
+});
+
+test("computeQuietTurnStateDigest ignores volatile read envelopes and detects real state changes", () => {
+  const baseContract = {
+    goal_id: "g-quiet",
+    effective_action: "terminal_no_followup",
+    interaction_contract: {
+      mode: "terminal_no_followup",
+      agent_channel: {must_attempt: false, delivery_allowed: false, quiet_noop_allowed: true},
+    },
+    agent_todo_summary: {open_count: 1, monitor_due_count: 0},
+  };
+  const d1 = computeQuietTurnStateDigest({
+    goal_id: "g-quiet",
+    agent_id: "a1",
+    route: {kind: "wait", would_invoke_host: false},
+    work_contract: {
+      ...baseContract,
+      projection_envelope: {observed_at: "2026-11-24T10:00:00Z", age_seconds: 0},
+      contract_binding: {source_decision_hash: "sha256:" + "1".repeat(64)},
+      heartbeat_receipt: {turn_instance_id: "t-1"},
+    },
+  });
+  const d2 = computeQuietTurnStateDigest({
+    goal_id: "g-quiet",
+    agent_id: "a1",
+    route: {kind: "wait", would_invoke_host: false},
+    work_contract: {
+      ...baseContract,
+      projection_envelope: {observed_at: "2026-11-24T10:05:00Z", age_seconds: 5},
+      contract_binding: {source_decision_hash: "sha256:" + "2".repeat(64)},
+      heartbeat_receipt: {turn_instance_id: "t-2"},
+    },
+  });
+  assert.equal(d1.state_digest, d2.state_digest);
+  assert.equal(d1.must_attempt, false);
+  assert.equal(d1.quiet_noop_allowed, true);
+
+  const dChanged = computeQuietTurnStateDigest({
+    goal_id: "g-quiet",
+    agent_id: "a1",
+    route: {kind: "wait", would_invoke_host: false},
+    work_contract: {
+      ...baseContract,
+      agent_todo_summary: {open_count: 2, monitor_due_count: 1},
+    },
+  });
+  assert.notEqual(d1.state_digest, dChanged.state_digest);
 });

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 from contextlib import closing
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -20,6 +21,7 @@ from typing import Any
 
 from ...file_lock import exclusive_file_lock
 from ..quota.turn_envelope import (
+    evaluate_epoch_prefetch_prompt_gate,
     evaluate_epoch_prefetch_swap,
     plan_stage_then_swap_prefetch,
 )
@@ -43,6 +45,80 @@ from .quiet_turn_store import (
 EPOCH_PREFETCH_SCHEMA_VERSION = "loopx_epoch_prefetch_state_v0"
 _HARD_WIRE_DRAIN_MULTIPLIER = 4
 _MIN_HARD_WIRE_DRAIN_BYTES = 262_144
+_MAX_VERIFIED_SOURCE_BYTES = 10 * 1024 * 1024
+DEFAULT_TOKENIZER_ENCODING = "o200k_base"
+
+
+def count_verifiable_tokens(
+    text: str,
+    *,
+    encoding_name: str = DEFAULT_TOKENIZER_ENCODING,
+    token_counter: Callable[[str], int] | None = None,
+) -> tuple[int, dict[str, Any]] | None:
+    """Count tokens using an inspectable tokenizer (`tiktoken` or explicit callable)."""
+    if token_counter is not None:
+        try:
+            count = token_counter(text)
+        except Exception:  # noqa: BLE001 - fail closed if configured counter raises
+            return None
+        if isinstance(count, bool) or not isinstance(count, int) or count < 0:
+            return None
+        return count, {"name": "configured_tokenizer", "encoding": encoding_name}
+    try:
+        from importlib.metadata import version
+        import tiktoken
+
+        encoding = tiktoken.get_encoding(encoding_name)
+        count = len(encoding.encode_ordinary(text))
+        try:
+            pkg_version = version("tiktoken")
+        except Exception:  # noqa: BLE001
+            pkg_version = "unknown"
+        return count, {"name": "tiktoken", "version": pkg_version, "encoding": encoding_name}
+    except Exception:  # noqa: BLE001 - missing/unavailable tokenizer fails closed
+        return None
+
+
+def _measure_verified_source_ref_tokens(
+    source_ref: Mapping[str, Any] | None,
+    *,
+    encoding_name: str = DEFAULT_TOKENIZER_ENCODING,
+    token_counter: Callable[[str], int] | None = None,
+) -> tuple[int, int, dict[str, Any]] | None:
+    """Verify `source_ref` on disk by sha256 and count UTF-8 baseline tokens."""
+    if not isinstance(source_ref, Mapping):
+        return None
+    raw_path = source_ref.get("path")
+    expected_sha = source_ref.get("sha256")
+    if (
+        not isinstance(raw_path, str)
+        or not raw_path
+        or not isinstance(expected_sha, str)
+        or len(expected_sha) != 64
+    ):
+        return None
+    path = Path(raw_path)
+    try:
+        if not path.is_file():
+            return None
+        if path.stat().st_size > _MAX_VERIFIED_SOURCE_BYTES:
+            return None
+        raw_bytes = path.read_bytes()
+    except OSError:
+        return None
+    if hashlib.sha256(raw_bytes).hexdigest() != expected_sha:
+        return None
+    try:
+        text = raw_bytes.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+    counted = count_verifiable_tokens(
+        text, encoding_name=encoding_name, token_counter=token_counter,
+    )
+    if counted is None:
+        return None
+    tokens, tokenizer_meta = counted
+    return len(raw_bytes), tokens, tokenizer_meta
 
 
 def _utf8_prefix(data: bytes, max_bytes: int) -> tuple[str, bool]:
@@ -387,6 +463,85 @@ def _conflict_keep_raw_receipt(
     )
 
 
+def _evaluate_swap_with_token_gate(
+    *,
+    epoch_prefetch: Mapping[str, Any],
+    context_epoch: str,
+    reclaimed_turns: int,
+    dropped_failures: int,
+    failure_facts: list[str] | tuple[str, ...],
+    open_obligations: list[str] | tuple[str, ...],
+    source_ref: Mapping[str, str] | None,
+    exit_code: int | None,
+    timed_out: bool,
+    truncated: bool,
+    raw_bytes_read: int,
+    prefetched_output: str,
+    baseline_bytes: int | None,
+    latency_ms: int,
+    error_observation: str | None,
+    require_token_gate: bool,
+    token_counter: Callable[[str], int] | None,
+) -> dict[str, Any]:
+    evaluated = evaluate_epoch_prefetch_swap(
+        epoch_prefetch=epoch_prefetch,
+        context_epoch=context_epoch,
+        reclaimed_turns=reclaimed_turns,
+        dropped_failures=dropped_failures,
+        failure_facts=failure_facts,
+        open_obligations=open_obligations,
+        source_ref=source_ref,
+        exit_code=exit_code,
+        timed_out=timed_out,
+        truncated=truncated,
+        raw_bytes_read=raw_bytes_read,
+        prefetched_output=prefetched_output,
+        baseline_bytes=baseline_bytes,
+        latency_ms=latency_ms,
+        error_observation=error_observation,
+    )
+    if evaluated.get("operator") != "EpochReset" or (source_ref is None and not require_token_gate):
+        return evaluated
+    encoding_name = str(epoch_prefetch.get("tokenizer_encoding") or DEFAULT_TOKENIZER_ENCODING)
+    measured_source = _measure_verified_source_ref_tokens(
+        source_ref, encoding_name=encoding_name, token_counter=token_counter,
+    )
+    measured_hydrated = count_verifiable_tokens(
+        str(evaluated.get("hydrated_text") or ""),
+        encoding_name=encoding_name,
+        token_counter=token_counter,
+    )
+    tokenizer_meta = (
+        measured_hydrated[1]
+        if measured_hydrated is not None
+        else (measured_source[2] if measured_source is not None else None)
+    )
+    gated = evaluate_epoch_prefetch_swap(
+        epoch_prefetch=epoch_prefetch,
+        context_epoch=context_epoch,
+        reclaimed_turns=reclaimed_turns,
+        dropped_failures=dropped_failures,
+        failure_facts=failure_facts,
+        open_obligations=open_obligations,
+        source_ref=source_ref,
+        exit_code=exit_code,
+        timed_out=timed_out,
+        truncated=truncated,
+        raw_bytes_read=raw_bytes_read,
+        prefetched_output=prefetched_output,
+        baseline_bytes=measured_source[0] if measured_source is not None else baseline_bytes,
+        baseline_tokens=measured_source[1] if measured_source is not None else None,
+        hydrated_tokens=measured_hydrated[0] if measured_hydrated is not None else None,
+        tokenizer=tokenizer_meta,
+        require_token_gate=True,
+        latency_ms=latency_ms,
+        error_observation=error_observation,
+    )
+    if measured_source is not None and gated.get("operator") == "EpochReset":
+        return {**gated, "baseline_tokens_verified": True}
+    return gated
+
+
 def resolve_or_execute_epoch_prefetch(
     *,
     epoch_prefetch: Mapping[str, Any] | None,
@@ -404,6 +559,8 @@ def resolve_or_execute_epoch_prefetch(
     existing_inline_record: Mapping[str, Any] | None = None,
     runner: Callable[..., dict[str, Any]] | None = None,
     allow_execute: bool = True,
+    require_token_gate: bool = False,
+    token_counter: Callable[[str], int] | None = None,
 ) -> dict[str, Any] | None:
     """Resolve once-only Stage-then-Swap EpochReset prefetch or fail closed to KeepRaw.
 
@@ -536,7 +693,7 @@ def resolve_or_execute_epoch_prefetch(
                 max_output_bytes=int(plan["max_output_bytes"]),
                 cwd=cwd,
             )
-            evaluated = evaluate_epoch_prefetch_swap(
+            evaluated = _evaluate_swap_with_token_gate(
                 epoch_prefetch=epoch_prefetch,
                 context_epoch=context_epoch,
                 reclaimed_turns=reclaimed_turns,
@@ -552,6 +709,8 @@ def resolve_or_execute_epoch_prefetch(
                 baseline_bytes=baseline_bytes,
                 latency_ms=int(probe.get("latency_ms") or 0),
                 error_observation=probe.get("error_observation"),
+                require_token_gate=require_token_gate,
+                token_counter=token_counter,
             )
             executed = True
 
@@ -650,15 +809,38 @@ def _turn_epoch_inputs(
     }
 
 
-def _safe_rendered_prompt_bytes(request: Mapping[str, Any]) -> int | None:
-    """Measure the exact UTF-8 byte length rendered for Codex CLI, when renderable."""
+def _safe_rendered_prompt(request: Mapping[str, Any]) -> str | None:
+    """Render the exact Codex CLI prompt text when the request is renderable."""
     from .codex_cli import _prompt
 
     try:
-        rendered = _prompt(request)
+        return _prompt(request)
     except (ValueError, RuntimeError, TypeError, KeyError):
         return None
-    return len(rendered.encode("utf-8"))
+
+
+_PROMPT_GATE_AUDIT_FIELDS = (
+    "net_savings_tokens",
+    "cold_prefill_amortization_tokens",
+    "amortized_net_savings_tokens",
+    "min_net_savings_tokens",
+    "rendered_prompt_baseline_bytes",
+    "rendered_prompt_delivered_bytes",
+    "rendered_prompt_delta_bytes",
+    "rendered_prompt_baseline_tokens",
+    "rendered_prompt_delivered_tokens",
+    "rendered_prompt_delta_tokens",
+    "tokenizer",
+)
+
+
+def _apply_prompt_gate_audit_fields(
+    target: dict[str, Any],
+    adjudicated: Mapping[str, Any],
+) -> None:
+    for field in _PROMPT_GATE_AUDIT_FIELDS:
+        if field in adjudicated and adjudicated[field] is not None:
+            target[field] = adjudicated[field]
 
 
 def _keep_raw_prefetch_payload(
@@ -670,6 +852,7 @@ def _keep_raw_prefetch_payload(
     rendered_baseline_bytes: int | None,
     rendered_delivered_bytes: int | None,
     error_observation: str | None = None,
+    adjudicated: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     header_fields = receipt.get("header_fields") if isinstance(receipt.get("header_fields"), Mapping) else {}
     facts = list(receipt.get("preserved_failure_facts") or header_fields.get("failure_facts") or ())
@@ -695,9 +878,59 @@ def _keep_raw_prefetch_payload(
         payload["rendered_prompt_delivered_bytes"] = rendered_delivered_bytes
         if rendered_baseline_bytes is not None:
             payload["rendered_prompt_delta_bytes"] = rendered_delivered_bytes - rendered_baseline_bytes
+    if adjudicated is not None:
+        _apply_prompt_gate_audit_fields(payload, adjudicated)
     updated = dict(request)
     updated["epoch_prefetch"] = payload
     return updated
+
+
+def _external_verified_baseline(
+    receipt: Mapping[str, Any],
+    *,
+    encoding_name: str,
+    token_counter: Callable[[str], int] | None,
+) -> tuple[int | None, int | None]:
+    raw_bytes = receipt.get("baseline_bytes")
+    fallback_bytes = (
+        int(raw_bytes) if isinstance(raw_bytes, int) and not isinstance(raw_bytes, bool) else None
+    )
+    measured = _measure_verified_source_ref_tokens(
+        receipt.get("source_ref") if isinstance(receipt.get("source_ref"), Mapping) else None,
+        encoding_name=encoding_name,
+        token_counter=token_counter,
+    )
+    if measured is not None:
+        return measured[0], measured[1]
+    receipt_tokens = receipt.get("baseline_tokens")
+    receipt_tokenizer = receipt.get("tokenizer")
+    if (
+        receipt.get("baseline_tokens_verified") is True
+        and isinstance(receipt_tokens, int)
+        and not isinstance(receipt_tokens, bool)
+        and isinstance(receipt_tokenizer, Mapping)
+        and receipt_tokenizer.get("encoding") == encoding_name
+    ):
+        return fallback_bytes, int(receipt_tokens)
+    return fallback_bytes, None
+
+
+def _prompt_gate_policy(
+    epoch_prefetch: Mapping[str, Any] | None,
+    receipt: Mapping[str, Any],
+) -> dict[str, Any] | None:
+    if isinstance(epoch_prefetch, Mapping):
+        return dict(epoch_prefetch)
+    policy: dict[str, Any] = {}
+    for key in (
+        "min_net_savings_bytes",
+        "min_net_savings_tokens",
+        "cold_prefill_amortization_tokens",
+        "tokenizer_encoding",
+    ):
+        if key in receipt and receipt[key] is not None:
+            policy[key] = receipt[key]
+    return policy or None
 
 
 def apply_turn_epoch_prefetch_to_request(
@@ -705,10 +938,15 @@ def apply_turn_epoch_prefetch_to_request(
     receipt: Mapping[str, Any],
     *,
     replace_exploratory_context: bool = False,
+    epoch_prefetch: Mapping[str, Any] | None = None,
+    token_counter: Callable[[str], int] | None = None,
 ) -> dict[str, Any]:
-    """Attach bounded Stage-then-Swap observation onto a Turn host request with real prompt-byte accounting."""
+    """Attach Stage-then-Swap observation onto a host request with verifiable prompt token gating."""
+    policy_cfg = _prompt_gate_policy(epoch_prefetch, receipt)
+    encoding_name = str((policy_cfg or {}).get("tokenizer_encoding") or DEFAULT_TOKENIZER_ENCODING)
     if receipt.get("operator") != "EpochReset":
-        before_bytes = _safe_rendered_prompt_bytes(request)
+        before_prompt = _safe_rendered_prompt(request)
+        before_bytes = len(before_prompt.encode("utf-8")) if before_prompt is not None else None
         updated_keep = _keep_raw_prefetch_payload(
             request,
             receipt,
@@ -717,8 +955,9 @@ def apply_turn_epoch_prefetch_to_request(
             rendered_baseline_bytes=before_bytes,
             rendered_delivered_bytes=None,
         )
-        after_bytes = _safe_rendered_prompt_bytes(updated_keep)
-        if after_bytes is not None:
+        after_prompt = _safe_rendered_prompt(updated_keep)
+        if after_prompt is not None:
+            after_bytes = len(after_prompt.encode("utf-8"))
             updated_keep["epoch_prefetch"]["rendered_prompt_delivered_bytes"] = after_bytes
             if before_bytes is not None:
                 updated_keep["epoch_prefetch"]["rendered_prompt_delta_bytes"] = after_bytes - before_bytes
@@ -748,62 +987,57 @@ def apply_turn_epoch_prefetch_to_request(
             "source_ref": receipt.get("source_ref"),
         }
 
-    before_bytes = _safe_rendered_prompt_bytes(request)
-    after_bytes = _safe_rendered_prompt_bytes(candidate)
-    if before_bytes is not None and after_bytes is not None:
-        prompt_delta = after_bytes - before_bytes
-        epoch_payload["rendered_prompt_baseline_bytes"] = before_bytes
-        epoch_payload["rendered_prompt_delivered_bytes"] = after_bytes
-        epoch_payload["rendered_prompt_delta_bytes"] = prompt_delta
-        if has_inline_exploratory:
-            actual_saved = before_bytes - after_bytes
-            if actual_saved <= 0:
-                return _keep_raw_prefetch_payload(
-                    request,
-                    receipt,
-                    fallback_reason="negative_net_savings",
-                    net_savings_bytes=actual_saved,
-                    rendered_baseline_bytes=before_bytes,
-                    rendered_delivered_bytes=after_bytes,
-                    error_observation=(
-                        f"Prefetch aborted atomically to KeepRaw (rendered prompt net change {actual_saved}B <= 0)."
-                    ),
-                )
-            honest_saved = min(potential_saved, actual_saved) if potential_saved > 0 else actual_saved
-            epoch_payload["bytes_saved"] = honest_saved
-            epoch_payload["net_savings_bytes"] = actual_saved
-        else:
-            receipt_baseline = receipt.get("baseline_bytes")
-            added_bytes = max(0, prompt_delta)
-            if isinstance(receipt_baseline, int) and not isinstance(receipt_baseline, bool):
-                external_net = int(receipt_baseline) - added_bytes
-                if external_net <= 0:
-                    return _keep_raw_prefetch_payload(
-                        request,
-                        receipt,
-                        fallback_reason="negative_net_savings",
-                        net_savings_bytes=external_net,
-                        rendered_baseline_bytes=before_bytes,
-                        rendered_delivered_bytes=after_bytes,
-                        error_observation=(
-                            f"Prefetch aborted atomically to KeepRaw (rendered prompt overhead {added_bytes}B >= baseline {receipt_baseline}B)."
-                        ),
-                    )
-                honest_saved = min(potential_saved, external_net) if potential_saved > 0 else external_net
-                epoch_payload["bytes_saved"] = honest_saved
-                epoch_payload["net_savings_bytes"] = external_net
-        return candidate
-
-    if has_inline_exploratory and not replace_exploratory_context:
+    raw_prompt = _safe_rendered_prompt(request)
+    epoch_prompt = _safe_rendered_prompt(candidate)
+    before_bytes = len(raw_prompt.encode("utf-8")) if raw_prompt is not None else None
+    after_bytes = len(epoch_prompt.encode("utf-8")) if epoch_prompt is not None else None
+    before_counted = (
+        count_verifiable_tokens(raw_prompt, encoding_name=encoding_name, token_counter=token_counter)
+        if raw_prompt is not None
+        else None
+    )
+    after_counted = (
+        count_verifiable_tokens(epoch_prompt, encoding_name=encoding_name, token_counter=token_counter)
+        if epoch_prompt is not None
+        else None
+    )
+    tokenizer_meta = (
+        before_counted[1]
+        if before_counted is not None and after_counted is not None
+        else None
+    )
+    ext_bytes, ext_tokens = (
+        (None, None)
+        if has_inline_exploratory
+        else _external_verified_baseline(receipt, encoding_name=encoding_name, token_counter=token_counter)
+    )
+    adjudicated = evaluate_epoch_prefetch_prompt_gate(
+        epoch_prefetch=policy_cfg,
+        has_inline_exploratory=has_inline_exploratory,
+        replace_exploratory_context=replace_exploratory_context,
+        rendered_prompt_baseline_bytes=before_bytes,
+        rendered_prompt_delivered_bytes=after_bytes,
+        rendered_prompt_baseline_tokens=before_counted[0] if before_counted is not None else None,
+        rendered_prompt_delivered_tokens=after_counted[0] if after_counted is not None else None,
+        external_baseline_bytes=ext_bytes,
+        external_baseline_tokens=ext_tokens,
+        potential_bytes_saved=potential_saved,
+        tokenizer=tokenizer_meta,
+    )
+    if adjudicated.get("operator") != "EpochReset":
         return _keep_raw_prefetch_payload(
             request,
             receipt,
-            fallback_reason="negative_net_savings",
-            net_savings_bytes=0,
-            rendered_baseline_bytes=None,
-            rendered_delivered_bytes=None,
-            error_observation="Prefetch aborted atomically to KeepRaw (append mode does not replace exploratory_context).",
+            fallback_reason=str(adjudicated.get("fallback_reason") or "negative_net_savings"),
+            net_savings_bytes=int(adjudicated.get("net_savings_bytes") or 0),
+            rendered_baseline_bytes=before_bytes,
+            rendered_delivered_bytes=after_bytes,
+            error_observation=str(adjudicated.get("error_observation") or ""),
+            adjudicated=adjudicated,
         )
+    epoch_payload["bytes_saved"] = adjudicated["bytes_saved"]
+    epoch_payload["net_savings_bytes"] = adjudicated["net_savings_bytes"]
+    _apply_prompt_gate_audit_fields(epoch_payload, adjudicated)
     return candidate
 
 
@@ -944,6 +1178,7 @@ def prepare_turn_epoch_context(
                 replace_exploratory_context=bool(
                     effective_epoch_prefetch.get("replace_exploratory_context")
                 ),
+                epoch_prefetch=effective_epoch_prefetch,
             )
             adjudicated = updated_request.get("epoch_prefetch")
             if isinstance(adjudicated, Mapping):
@@ -957,10 +1192,8 @@ def prepare_turn_epoch_context(
                     "net_savings_bytes",
                     "potential_bytes_saved",
                     "round_trips_saved",
-                    "rendered_prompt_baseline_bytes",
-                    "rendered_prompt_delivered_bytes",
-                    "rendered_prompt_delta_bytes",
                     "error_observation",
+                    *_PROMPT_GATE_AUDIT_FIELDS,
                 ):
                     if field in adjudicated:
                         prefetch_receipt[field] = adjudicated[field]
@@ -1147,6 +1380,7 @@ def resolve_codex_context_epoch_prefetch_hook(
             baseline_bytes=baseline_bytes,
             cwd=event.get("cwd"),
             existing_inline_record=current_state.get("epoch_prefetch"),
+            require_token_gate=True,
         )
         if receipt is not None:
             current_state["epoch_prefetch"] = receipt

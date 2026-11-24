@@ -18,7 +18,7 @@ import sqlite3
 from typing import Any
 
 from ...file_lock import exclusive_file_lock
-from ..quota.turn_envelope import evaluate_quiet_turn
+from ..quota.turn_envelope import compute_quiet_turn_state_digest, evaluate_quiet_turn
 from .journal_store import TURN_KEY_RE
 
 QUIET_TURN_STATE_SCHEMA_VERSION = "loopx_quiet_turn_state_v0"
@@ -214,6 +214,34 @@ def _hook_quiet_contract_inputs(
     return work_contract_slice, turn_envelope_slice, must_attempt_opt, quiet_cap
 
 
+def build_cli_quiet_turn_option(
+    plan: Mapping[str, Any],
+    *,
+    goal_id: str,
+    agent_id: str,
+) -> dict[str, Any]:
+    """Build structured Quiet-Turn opt-in config from the authoritative Turn plan."""
+    authoritative = compute_quiet_turn_state_digest(
+        goal_id=goal_id,
+        agent_id=agent_id,
+        route=plan.get("route") if isinstance(plan.get("route"), Mapping) else None,
+        work_contract=(
+            plan.get("work_contract") if isinstance(plan.get("work_contract"), Mapping) else None
+        ),
+        turn_envelope=(
+            plan.get("turn_envelope") if isinstance(plan.get("turn_envelope"), Mapping) else None
+        ),
+    )
+    return {
+        "enabled": True,
+        "quiet_noop_allowed": bool(authoritative["quiet_noop_allowed"]),
+        "must_attempt": bool(authoritative["must_attempt"]),
+        "current_state_digest": str(authoritative["state_digest"]),
+        "skip_host_when_unchanged": True,
+        "record_wait_baseline_when_changed": True,
+    }
+
+
 def quiet_turn_target_params(
     *,
     plan: Mapping[str, Any],
@@ -229,25 +257,21 @@ def quiet_turn_target_params(
     must_attempt_opt = qt_cfg.get("must_attempt") is True
     scope_key = f"turn_quiet:{goal_id}:{agent_id}"
     raw_envelope = plan.get("turn_envelope")
-    contract_for_digest = plan.get("work_contract") or (
-        raw_envelope if isinstance(raw_envelope, Mapping) else {}
-    )
-    state_digest = (
-        str(qt_cfg["current_state_digest"])
-        if isinstance(qt_cfg.get("current_state_digest"), str)
-        else sha256_text(
-            json.dumps(
-                {
-                    "goal_id": goal_id,
-                    "agent_id": agent_id,
-                    "route": plan.get("route"),
-                    "work_contract": contract_for_digest,
-                },
-                ensure_ascii=False,
-                sort_keys=True,
-            )
+    if isinstance(qt_cfg.get("current_state_digest"), str):
+        state_digest = str(qt_cfg["current_state_digest"])
+    else:
+        computed = compute_quiet_turn_state_digest(
+            goal_id=goal_id,
+            agent_id=agent_id,
+            route=plan.get("route") if isinstance(plan.get("route"), Mapping) else None,
+            work_contract=(
+                plan.get("work_contract") if isinstance(plan.get("work_contract"), Mapping) else None
+            ),
+            turn_envelope=(
+                raw_envelope if isinstance(raw_envelope, Mapping) else None
+            ),
         )
-    )
+        state_digest = str(computed["state_digest"])
     return QuietTurnTarget(
         scope_key=scope_key,
         file_path=goal_state_root / "quiet_turn" / f"{sha256_text(scope_key)}.json",
@@ -826,6 +850,88 @@ def _record_quiet_turn_skip_receipt(
         return skip_payload, False
 
 
+def _evaluate_quiet_skip_candidate(
+    *,
+    plan: Mapping[str, Any],
+    journal_path: Path,
+    goal_id: str,
+    settlement_lineage: Mapping[str, Any] | None,
+    options: Mapping[str, Any],
+) -> tuple[Path, str, QuietTurnTarget, dict[str, Any], Mapping[str, Any]] | None:
+    quiet_turn = options.get("quiet_turn", False)
+    decision_capture_payload = options.get("decision_capture_payload")
+    if not is_turn_option_enabled(
+        quiet_turn, decision_capture_payload, "quiet_turn", allow_bool_true=True,
+    ):
+        return None
+    effective_quiet = _resolve_effective_quiet(quiet_turn, decision_capture_payload)
+    skip_host_cfg = effective_quiet if isinstance(effective_quiet, Mapping) else {}
+    if not skip_host_cfg.get("skip_host_when_unchanged"):
+        return None
+    goal_state_root = journal_path.parent.parent
+    agent_id = effective_turn_agent_id(plan, settlement_lineage)
+    target = quiet_turn_target_params(
+        plan=plan,
+        goal_id=goal_id,
+        agent_id=agent_id,
+        goal_state_root=goal_state_root,
+        effective_quiet=effective_quiet,
+    )
+    with exclusive_file_lock(target.file_path):
+        quiet_meta = resolve_quiet_turn_metadata(
+            scope_key=target.scope_key,
+            file_path=target.file_path,
+            sqlite_path=target.sqlite_path,
+            enabled=True,
+            quiet_noop_allowed=target.quiet_noop_allowed,
+            must_attempt=target.must_attempt,
+            state_changed=target.state_changed,
+            current_state_digest=target.state_digest,
+            record_if_changed=False,
+            work_contract=target.work_contract,
+            turn_envelope=target.turn_envelope,
+        )
+    return goal_state_root, agent_id, target, quiet_meta, skip_host_cfg
+
+
+def _skip_payload_from_meta(
+    *,
+    plan: Mapping[str, Any],
+    goal_state_root: Path,
+    agent_id: str,
+    goal_id: str,
+    turn_key: str,
+    target: QuietTurnTarget,
+    quiet_meta: Mapping[str, Any],
+    host_projection: Mapping[str, Any],
+    empty_effects: Mapping[str, bool],
+    payload_builder: Callable[..., dict[str, Any]],
+) -> dict[str, Any]:
+    stored_receipt, replayed_existing = _record_quiet_turn_skip_receipt(
+        goal_state_root=goal_state_root,
+        sqlite_path=target.sqlite_path,
+        goal_id=goal_id,
+        agent_id=agent_id,
+        turn_key=turn_key,
+        scope_key=target.scope_key,
+        quiet_meta=quiet_meta,
+    )
+    returned_quiet = dict(stored_receipt["quiet_turn"])
+    if replayed_existing:
+        returned_quiet["replayed"] = True
+    return {
+        **payload_builder(
+            plan,
+            {"status": "stopped", "host": host_projection, "reason": "quiet_turn_unchanged"},
+            execute=True,
+            replayed=replayed_existing,
+            effects=empty_effects,
+        ),
+        "status": "skipped",
+        "quiet_turn": returned_quiet,
+    }
+
+
 def maybe_skip_quiet_turn_before_admission(
     *,
     plan: Mapping[str, Any],
@@ -852,63 +958,30 @@ def maybe_skip_quiet_turn_before_admission(
     if replayed_payload is not None:
         return replayed_payload
 
-    quiet_turn = options.get("quiet_turn", False)
-    decision_capture_payload = options.get("decision_capture_payload")
-    if not is_turn_option_enabled(
-        quiet_turn, decision_capture_payload, "quiet_turn", allow_bool_true=True,
-    ):
-        return None
-    effective_quiet = _resolve_effective_quiet(quiet_turn, decision_capture_payload)
-    skip_host_cfg = effective_quiet if isinstance(effective_quiet, Mapping) else {}
-    if not skip_host_cfg.get("skip_host_when_unchanged"):
-        return None
-    goal_state_root = journal_path.parent.parent
-    agent_id = effective_turn_agent_id(plan, settlement_lineage)
-    target = quiet_turn_target_params(
+    evaluated = _evaluate_quiet_skip_candidate(
         plan=plan,
+        journal_path=journal_path,
         goal_id=goal_id,
-        agent_id=agent_id,
-        goal_state_root=goal_state_root,
-        effective_quiet=effective_quiet,
+        settlement_lineage=settlement_lineage,
+        options=options,
     )
-    quiet_meta = resolve_quiet_turn_metadata(
-        scope_key=target.scope_key,
-        file_path=target.file_path,
-        sqlite_path=target.sqlite_path,
-        enabled=True,
-        quiet_noop_allowed=target.quiet_noop_allowed,
-        must_attempt=target.must_attempt,
-        state_changed=target.state_changed,
-        current_state_digest=target.state_digest,
-        record_if_changed=False,
-        work_contract=target.work_contract,
-        turn_envelope=target.turn_envelope,
-    )
+    if evaluated is None:
+        return None
+    goal_state_root, agent_id, target, quiet_meta, _skip_host_cfg = evaluated
     if not quiet_meta.get("skipped"):
         return None
-    stored_receipt, replayed_existing = _record_quiet_turn_skip_receipt(
+    return _skip_payload_from_meta(
+        plan=plan,
         goal_state_root=goal_state_root,
-        sqlite_path=target.sqlite_path,
-        goal_id=goal_id,
         agent_id=agent_id,
+        goal_id=goal_id,
         turn_key=turn_key,
-        scope_key=target.scope_key,
+        target=target,
         quiet_meta=quiet_meta,
+        host_projection=host_projection,
+        empty_effects=empty_effects,
+        payload_builder=payload_builder,
     )
-    returned_quiet = dict(stored_receipt["quiet_turn"])
-    if replayed_existing:
-        returned_quiet["replayed"] = True
-    return {
-        **payload_builder(
-            plan,
-            {"status": "stopped", "host": host_projection, "reason": "quiet_turn_unchanged"},
-            execute=True,
-            replayed=replayed_existing,
-            effects=empty_effects,
-        ),
-        "status": "skipped",
-        "quiet_turn": returned_quiet,
-    }
 
 
 def resolve_quiet_wait_or_replay_before_admission(
@@ -944,19 +1017,60 @@ def resolve_quiet_wait_or_replay_before_admission(
         return None, request
     if needs_host and goal_admission is not None:
         goal_admission.require_current()
-    skip_payload = maybe_skip_quiet_turn_before_admission(
+    evaluated = _evaluate_quiet_skip_candidate(
         plan=plan,
         journal_path=journal_path,
         goal_id=goal_id,
-        turn_key=turn_key,
         settlement_lineage=settlement_lineage,
-        host_projection=host_projection,
-        empty_effects=empty_effects,
         options=options,
-        payload_builder=payload_builder,
     )
-    if skip_payload is not None:
-        return skip_payload, {}
+    if evaluated is not None:
+        goal_state_root, agent_id, target, quiet_meta, skip_host_cfg = evaluated
+        if quiet_meta.get("state_conflict") or quiet_meta.get("state_corrupt"):
+            raise ValueError(f"Quiet-Turn state store error: {quiet_meta.get('reason')}")
+        if quiet_meta.get("skipped"):
+            return (
+                _skip_payload_from_meta(
+                    plan=plan,
+                    goal_state_root=goal_state_root,
+                    agent_id=agent_id,
+                    goal_id=goal_id,
+                    turn_key=turn_key,
+                    target=target,
+                    quiet_meta=quiet_meta,
+                    host_projection=host_projection,
+                    empty_effects=empty_effects,
+                    payload_builder=payload_builder,
+                ),
+                {},
+            )
+        if (
+            quiet_meta.get("quiet_noop_allowed") is True
+            and skip_host_cfg.get("record_wait_baseline_when_changed") is True
+            and skip_host_cfg.get("state_changed") is None
+            and target.state_digest
+        ):
+            with exclusive_file_lock(target.file_path):
+                commit_quiet_turn_state(
+                    scope_key=target.scope_key,
+                    file_path=target.file_path,
+                    sqlite_path=target.sqlite_path,
+                    state_digest=target.state_digest,
+                    metadata=quiet_meta,
+                )
+            return (
+                {
+                    **payload_builder(
+                        plan,
+                        {"status": "stopped", "host": host_projection, "reason": "quiet_turn_state_changed"},
+                        execute=True,
+                        replayed=False,
+                        effects=empty_effects,
+                    ),
+                    "quiet_turn": dict(quiet_meta),
+                },
+                {},
+            )
     return None, request_builder(plan)
 
 

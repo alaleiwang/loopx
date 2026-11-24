@@ -424,9 +424,20 @@ def _render_prompt(request: Mapping[str, Any], *, checked: Mapping[str, Any] | N
                 "preserved_open_obligations",
                 "error_observation",
                 "potential_bytes_saved",
+                "net_savings_tokens",
+                "cold_prefill_amortization_tokens",
+                "amortized_net_savings_tokens",
+                "min_net_savings_tokens",
+                "baseline_tokens",
+                "hydrated_tokens",
+                "baseline_tokens_verified",
+                "tokenizer",
                 "rendered_prompt_baseline_bytes",
                 "rendered_prompt_delivered_bytes",
                 "rendered_prompt_delta_bytes",
+                "rendered_prompt_baseline_tokens",
+                "rendered_prompt_delivered_tokens",
+                "rendered_prompt_delta_tokens",
             }
         }
         model_request = {**dict(model_request), "epoch_prefetch": compact_prefetch}

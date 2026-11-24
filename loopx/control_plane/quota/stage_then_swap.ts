@@ -21,6 +21,16 @@ export const MAX_PREFETCH_TIMEOUT_MS = 60000;
 export const DEFAULT_PREFETCH_MAX_OUTPUT_BYTES = 16384;
 export const MIN_PREFETCH_MAX_OUTPUT_BYTES = 128;
 export const MAX_PREFETCH_MAX_OUTPUT_BYTES = 65536;
+export const DEFAULT_MIN_NET_SAVINGS_TOKENS = 64;
+export const DEFAULT_COLD_PREFILL_AMORTIZATION_DIVISOR = 20;
+export const DEFAULT_TOKENIZER_ENCODING = "o200k_base";
+const SUPPORTED_TOKENIZER_ENCODINGS = new Set([
+  "o200k_base",
+  "cl100k_base",
+  "o200k_harmony",
+  "p50k_base",
+  "r50k_base",
+]);
 
 export type ContextPolicyOperator = (typeof CONTEXT_POLICY_OPERATORS)[number];
 
@@ -39,6 +49,9 @@ export interface NormalizedStageThenSwapPolicy {
   timeout_ms: number;
   max_output_bytes: number;
   min_net_savings_bytes: number | null;
+  min_net_savings_tokens: number;
+  cold_prefill_amortization_tokens: number | null;
+  tokenizer_encoding: string;
   reject_on_truncation: boolean;
   replace_exploratory_context: boolean;
 }
@@ -104,6 +117,9 @@ export function normalizeStageThenSwapConfig(value: unknown): NormalizedStageThe
       timeout_ms: DEFAULT_PREFETCH_TIMEOUT_MS,
       max_output_bytes: DEFAULT_PREFETCH_MAX_OUTPUT_BYTES,
       min_net_savings_bytes: null,
+      min_net_savings_tokens: DEFAULT_MIN_NET_SAVINGS_TOKENS,
+      cold_prefill_amortization_tokens: null,
+      tokenizer_encoding: DEFAULT_TOKENIZER_ENCODING,
       reject_on_truncation: false,
       replace_exploratory_context: false,
     };
@@ -130,6 +146,25 @@ export function normalizeStageThenSwapConfig(value: unknown): NormalizedStageThe
     0,
     10_000_000,
   );
+  const min_net_savings_tokens =
+    optionalInt(
+      config.min_net_savings_tokens,
+      "epoch_prefetch.min_net_savings_tokens",
+      0,
+      10_000_000,
+    ) ?? DEFAULT_MIN_NET_SAVINGS_TOKENS;
+  const cold_prefill_amortization_tokens = optionalInt(
+    config.cold_prefill_amortization_tokens,
+    "epoch_prefetch.cold_prefill_amortization_tokens",
+    0,
+    10_000_000,
+  );
+  const tokenizer_encoding =
+    optionalNonEmptyString(config.tokenizer_encoding, "epoch_prefetch.tokenizer_encoding")
+    ?? DEFAULT_TOKENIZER_ENCODING;
+  if (!SUPPORTED_TOKENIZER_ENCODINGS.has(tokenizer_encoding)) {
+    throw new EffectRuntimeRequestError("epoch_prefetch.tokenizer_encoding is unsupported");
+  }
   const reject_on_truncation =
     config.reject_on_truncation === undefined
       ? false
@@ -160,6 +195,9 @@ export function normalizeStageThenSwapConfig(value: unknown): NormalizedStageThe
     timeout_ms,
     max_output_bytes,
     min_net_savings_bytes,
+    min_net_savings_tokens,
+    cold_prefill_amortization_tokens,
+    tokenizer_encoding,
     reject_on_truncation,
     replace_exploratory_context,
   };
@@ -434,6 +472,9 @@ export function planStageThenSwapPrefetch(rawRequest: JsonObject): JsonObject {
     timeout_ms: config.timeout_ms,
     max_output_bytes: config.max_output_bytes,
     min_net_savings_bytes: config.min_net_savings_bytes,
+    min_net_savings_tokens: config.min_net_savings_tokens,
+    cold_prefill_amortization_tokens: config.cold_prefill_amortization_tokens,
+    tokenizer_encoding: config.tokenizer_encoding,
     reject_on_truncation: config.reject_on_truncation,
     replace_exploratory_context: config.replace_exploratory_context,
     initiator: config.initiator,
@@ -587,6 +628,98 @@ function inspectStructuredPrefetchOutput(
   }
 }
 
+function normalizeTokenizerProvenance(
+  value: unknown,
+  expectedEncoding?: string,
+): {name: string; encoding: string; version?: string} | null {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const obj = value as JsonObject;
+  const name = typeof obj.name === "string" ? obj.name.trim() : "";
+  const encoding = typeof obj.encoding === "string" ? obj.encoding.trim() : "";
+  if (!name || !encoding) return null;
+  if (expectedEncoding && encoding !== expectedEncoding) return null;
+  const version = typeof obj.version === "string" && obj.version.trim() ? obj.version.trim() : undefined;
+  return {name, encoding, ...(version ? {version} : {})};
+}
+
+interface TokenSavingsGateResult {
+  evaluated: boolean;
+  passed: boolean;
+  fallback_reason: string | null;
+  baseline_tokens: number | null;
+  delivered_tokens: number | null;
+  raw_net_savings_tokens: number | null;
+  cold_prefill_amortization_tokens: number | null;
+  amortized_net_savings_tokens: number | null;
+  min_net_savings_tokens: number;
+  tokenizer: {name: string; encoding: string; version?: string} | null;
+}
+
+function evaluateNetTokenSavingsGate(params: {
+  min_net_savings_tokens: number;
+  cold_prefill_amortization_tokens: number | null;
+  tokenizer_encoding: string;
+  baseline_tokens: number | null;
+  delivered_tokens: number | null;
+  rebased_prompt_tokens: number | null;
+  tokenizer: unknown;
+  require_token_gate: boolean;
+}): TokenSavingsGateResult {
+  const tokenizer = normalizeTokenizerProvenance(params.tokenizer, params.tokenizer_encoding);
+  const {baseline_tokens, delivered_tokens, rebased_prompt_tokens} = params;
+  if (
+    baseline_tokens === null
+    || delivered_tokens === null
+    || (params.require_token_gate && tokenizer === null)
+  ) {
+    if (!params.require_token_gate && baseline_tokens === null && delivered_tokens === null) {
+      return {
+        evaluated: false,
+        passed: true,
+        fallback_reason: null,
+        baseline_tokens: null,
+        delivered_tokens: null,
+        raw_net_savings_tokens: null,
+        cold_prefill_amortization_tokens: null,
+        amortized_net_savings_tokens: null,
+        min_net_savings_tokens: params.min_net_savings_tokens,
+        tokenizer,
+      };
+    }
+    return {
+      evaluated: true,
+      passed: false,
+      fallback_reason: "token_estimation_unavailable",
+      baseline_tokens,
+      delivered_tokens,
+      raw_net_savings_tokens: null,
+      cold_prefill_amortization_tokens: null,
+      amortized_net_savings_tokens: null,
+      min_net_savings_tokens: params.min_net_savings_tokens,
+      tokenizer,
+    };
+  }
+  const rawNet = baseline_tokens - delivered_tokens;
+  const rebasedTokens = rebased_prompt_tokens ?? delivered_tokens;
+  const amortization =
+    params.cold_prefill_amortization_tokens
+    ?? Math.ceil(rebasedTokens / DEFAULT_COLD_PREFILL_AMORTIZATION_DIVISOR);
+  const amortizedNet = rawNet - amortization;
+  const passed = rawNet > 0 && amortizedNet >= params.min_net_savings_tokens;
+  return {
+    evaluated: true,
+    passed,
+    fallback_reason: passed ? null : "negative_net_savings",
+    baseline_tokens,
+    delivered_tokens,
+    raw_net_savings_tokens: rawNet,
+    cold_prefill_amortization_tokens: amortization,
+    amortized_net_savings_tokens: amortizedNet,
+    min_net_savings_tokens: params.min_net_savings_tokens,
+    tokenizer,
+  };
+}
+
 export function evaluateEpochPrefetchSwap(rawRequest: JsonObject): JsonObject {
   const config = normalizeStageThenSwapConfig(rawRequest.epoch_prefetch);
   const context_epoch = requireNonEmptyString(rawRequest.context_epoch, "context_epoch");
@@ -599,6 +732,11 @@ export function evaluateEpochPrefetchSwap(rawRequest: JsonObject): JsonObject {
   const open_obligations = cleanTextList(rawRequest.open_obligations, 64);
   const source_ref = normalizeSourceRef(rawRequest.source_ref);
   const baseline_bytes = optionalInt(rawRequest.baseline_bytes, "baseline_bytes", 0, 100_000_000);
+  const baseline_tokens = optionalInt(rawRequest.baseline_tokens, "baseline_tokens", 0, 100_000_000);
+  const hydrated_tokens = optionalInt(rawRequest.hydrated_tokens, "hydrated_tokens", 0, 100_000_000);
+  const require_token_gate = rawRequest.require_token_gate === undefined
+    ? false
+    : requireBoolean(rawRequest.require_token_gate, "require_token_gate");
   const latency_ms = optionalInt(rawRequest.latency_ms, "latency_ms", 0, 3_600_000) ?? 0;
   const timed_out = rawRequest.timed_out === undefined
     ? false
@@ -644,6 +782,16 @@ export function evaluateEpochPrefetchSwap(rawRequest: JsonObject): JsonObject {
   const hydrated_bytes = Buffer.byteLength(hydrated_text, "utf8");
   const net_savings_bytes = baseline_bytes === null ? null : baseline_bytes - hydrated_bytes;
   const minNetSavings = config.min_net_savings_bytes ?? (baseline_bytes === null ? 0 : 1);
+  const tokenGate = evaluateNetTokenSavingsGate({
+    min_net_savings_tokens: config.min_net_savings_tokens,
+    cold_prefill_amortization_tokens: config.cold_prefill_amortization_tokens,
+    tokenizer_encoding: config.tokenizer_encoding,
+    baseline_tokens,
+    delivered_tokens: hydrated_tokens,
+    rebased_prompt_tokens: hydrated_tokens,
+    tokenizer: rawRequest.tokenizer,
+    require_token_gate,
+  });
 
   let fallback_reason: string | null = null;
   if (!safety.allowed) {
@@ -664,7 +812,21 @@ export function evaluateEpochPrefetchSwap(rawRequest: JsonObject): JsonObject {
     fallback_reason = "output_overflow";
   } else if (baseline_bytes !== null && (net_savings_bytes ?? -1) < minNetSavings) {
     fallback_reason = "negative_net_savings";
+  } else if (tokenGate.evaluated && !tokenGate.passed) {
+    fallback_reason = tokenGate.fallback_reason;
   }
+
+  const tokenReceiptFields: JsonObject = tokenGate.evaluated
+    ? {
+        baseline_tokens: tokenGate.baseline_tokens,
+        hydrated_tokens: tokenGate.delivered_tokens,
+        net_savings_tokens: tokenGate.raw_net_savings_tokens,
+        cold_prefill_amortization_tokens: tokenGate.cold_prefill_amortization_tokens,
+        amortized_net_savings_tokens: tokenGate.amortized_net_savings_tokens,
+        min_net_savings_tokens: tokenGate.min_net_savings_tokens,
+        tokenizer: tokenGate.tokenizer,
+      }
+    : {};
 
   const output_sha256 = sha256Hex(prefetched_output);
   if (fallback_reason !== null) {
@@ -701,6 +863,7 @@ export function evaluateEpochPrefetchSwap(rawRequest: JsonObject): JsonObject {
       hydrated_text: null,
       output_sha256,
       error_observation: errorNote.slice(0, 512),
+      ...tokenReceiptFields,
     };
     return {
       ...baseReceipt,
@@ -740,10 +903,166 @@ export function evaluateEpochPrefetchSwap(rawRequest: JsonObject): JsonObject {
     hydrated_text,
     output_sha256,
     error_observation: null,
+    ...tokenReceiptFields,
   };
   return {
     ...committedReceipt,
     receipt_sha256: sha256Hex(JSON.stringify(committedReceipt)),
+  };
+}
+
+export function evaluateEpochPrefetchPromptGate(rawRequest: JsonObject): JsonObject {
+  const config =
+    rawRequest.epoch_prefetch === undefined || rawRequest.epoch_prefetch === null
+      ? normalizeStageThenSwapConfig(false)
+      : normalizeStageThenSwapConfig(rawRequest.epoch_prefetch);
+  const hasInline = requireBoolean(rawRequest.has_inline_exploratory, "has_inline_exploratory");
+  const replaceInline = requireBoolean(rawRequest.replace_exploratory_context, "replace_exploratory_context");
+  const beforeBytes = optionalInt(rawRequest.rendered_prompt_baseline_bytes, "rendered_prompt_baseline_bytes", 0, 100_000_000);
+  const afterBytes = optionalInt(rawRequest.rendered_prompt_delivered_bytes, "rendered_prompt_delivered_bytes", 0, 100_000_000);
+  const beforeTokens = optionalInt(rawRequest.rendered_prompt_baseline_tokens, "rendered_prompt_baseline_tokens", 0, 100_000_000);
+  const afterTokens = optionalInt(rawRequest.rendered_prompt_delivered_tokens, "rendered_prompt_delivered_tokens", 0, 100_000_000);
+  const externalBaselineBytes = optionalInt(rawRequest.external_baseline_bytes, "external_baseline_bytes", 0, 100_000_000);
+  const externalBaselineTokens = optionalInt(rawRequest.external_baseline_tokens, "external_baseline_tokens", 0, 100_000_000);
+  const potentialSaved = optionalInt(rawRequest.potential_bytes_saved, "potential_bytes_saved", 0, 100_000_000) ?? 0;
+
+  const promptDeltaBytes = beforeBytes !== null && afterBytes !== null ? afterBytes - beforeBytes : null;
+  const promptDeltaTokens = beforeTokens !== null && afterTokens !== null ? afterTokens - beforeTokens : null;
+
+  const abortKeepRaw = (params: {
+    fallback_reason: string;
+    net_savings_bytes: number;
+    tokenGate: TokenSavingsGateResult;
+    error_observation: string;
+  }): JsonObject => ({
+    operator: "KeepRaw",
+    status: "fallback_keep_raw",
+    fallback_reason: params.fallback_reason,
+    preserves_raw_state: true,
+    bytes_saved: 0,
+    net_savings_bytes: params.net_savings_bytes,
+    net_savings_tokens: params.tokenGate.raw_net_savings_tokens,
+    cold_prefill_amortization_tokens: params.tokenGate.cold_prefill_amortization_tokens,
+    amortized_net_savings_tokens: params.tokenGate.amortized_net_savings_tokens,
+    min_net_savings_tokens: params.tokenGate.min_net_savings_tokens,
+    round_trips_saved: 0,
+    rendered_prompt_baseline_bytes: beforeBytes,
+    rendered_prompt_delivered_bytes: afterBytes,
+    rendered_prompt_delta_bytes: promptDeltaBytes,
+    rendered_prompt_baseline_tokens: beforeTokens,
+    rendered_prompt_delivered_tokens: afterTokens,
+    rendered_prompt_delta_tokens: promptDeltaTokens,
+    tokenizer: params.tokenGate.tokenizer,
+    error_observation: params.error_observation,
+  });
+
+  if (hasInline && !replaceInline) {
+    const emptyGate = evaluateNetTokenSavingsGate({
+      min_net_savings_tokens: config.min_net_savings_tokens,
+      cold_prefill_amortization_tokens: config.cold_prefill_amortization_tokens,
+      tokenizer_encoding: config.tokenizer_encoding,
+      baseline_tokens: beforeTokens,
+      delivered_tokens: afterTokens,
+      rebased_prompt_tokens: afterTokens,
+      tokenizer: rawRequest.tokenizer,
+      require_token_gate: true,
+    });
+    return abortKeepRaw({
+      fallback_reason: "negative_net_savings",
+      net_savings_bytes: promptDeltaBytes !== null ? -Math.max(0, promptDeltaBytes) : 0,
+      tokenGate: emptyGate,
+      error_observation: "Prefetch aborted atomically to KeepRaw (append mode does not replace exploratory_context).",
+    });
+  }
+
+  if (
+    beforeBytes === null
+    || afterBytes === null
+    || beforeTokens === null
+    || afterTokens === null
+    || (!hasInline && externalBaselineTokens === null)
+  ) {
+    const missingGate = evaluateNetTokenSavingsGate({
+      min_net_savings_tokens: config.min_net_savings_tokens,
+      cold_prefill_amortization_tokens: config.cold_prefill_amortization_tokens,
+      tokenizer_encoding: config.tokenizer_encoding,
+      baseline_tokens: hasInline ? beforeTokens : externalBaselineTokens,
+      delivered_tokens: hasInline ? afterTokens : null,
+      rebased_prompt_tokens: afterTokens,
+      tokenizer: rawRequest.tokenizer,
+      require_token_gate: true,
+    });
+    return abortKeepRaw({
+      fallback_reason: "token_estimation_unavailable",
+      net_savings_bytes: 0,
+      tokenGate: missingGate,
+      error_observation:
+        "Prefetch aborted atomically to KeepRaw (verifiable prompt/source token estimation unavailable).",
+    });
+  }
+
+  const netSavingsBytes = hasInline
+    ? beforeBytes - afterBytes
+    : externalBaselineBytes !== null
+      ? externalBaselineBytes - Math.max(0, afterBytes - beforeBytes)
+      : 0;
+  const minBytesRequired = config.min_net_savings_bytes ?? (hasInline || externalBaselineBytes !== null ? 1 : 0);
+  const baselineTokensForGate = hasInline ? beforeTokens : externalBaselineTokens!;
+  const deliveredTokensForGate = hasInline ? afterTokens : Math.max(0, afterTokens - beforeTokens);
+  const tokenGate = evaluateNetTokenSavingsGate({
+    min_net_savings_tokens: config.min_net_savings_tokens,
+    cold_prefill_amortization_tokens: config.cold_prefill_amortization_tokens,
+    tokenizer_encoding: config.tokenizer_encoding,
+    baseline_tokens: baselineTokensForGate,
+    delivered_tokens: deliveredTokensForGate,
+    rebased_prompt_tokens: afterTokens,
+    tokenizer: rawRequest.tokenizer,
+    require_token_gate: true,
+  });
+
+  if (!tokenGate.passed) {
+    const reason = tokenGate.fallback_reason ?? "negative_net_savings";
+    return abortKeepRaw({
+      fallback_reason: reason,
+      net_savings_bytes: netSavingsBytes,
+      tokenGate,
+      error_observation:
+        reason === "token_estimation_unavailable"
+          ? "Prefetch aborted atomically to KeepRaw (verifiable tokenizer provenance missing)."
+          : `Prefetch aborted atomically to KeepRaw (amortized net token savings ${tokenGate.amortized_net_savings_tokens} < ${tokenGate.min_net_savings_tokens}; raw token delta ${tokenGate.raw_net_savings_tokens}, cold prefill amortization ${tokenGate.cold_prefill_amortization_tokens}).`,
+    });
+  }
+
+  if ((hasInline || externalBaselineBytes !== null) && netSavingsBytes < minBytesRequired) {
+    return abortKeepRaw({
+      fallback_reason: "negative_net_savings",
+      net_savings_bytes: netSavingsBytes,
+      tokenGate,
+      error_observation: `Prefetch aborted atomically to KeepRaw (rendered prompt net byte savings ${netSavingsBytes}B < ${minBytesRequired}B).`,
+    });
+  }
+
+  const bytesSaved = potentialSaved > 0 ? Math.min(potentialSaved, Math.max(0, netSavingsBytes)) : Math.max(0, netSavingsBytes);
+  return {
+    operator: "EpochReset",
+    status: "committed",
+    fallback_reason: null,
+    preserves_raw_state: false,
+    bytes_saved: bytesSaved,
+    net_savings_bytes: netSavingsBytes,
+    net_savings_tokens: tokenGate.raw_net_savings_tokens,
+    cold_prefill_amortization_tokens: tokenGate.cold_prefill_amortization_tokens,
+    amortized_net_savings_tokens: tokenGate.amortized_net_savings_tokens,
+    min_net_savings_tokens: tokenGate.min_net_savings_tokens,
+    round_trips_saved: 1,
+    rendered_prompt_baseline_bytes: beforeBytes,
+    rendered_prompt_delivered_bytes: afterBytes,
+    rendered_prompt_delta_bytes: promptDeltaBytes,
+    rendered_prompt_baseline_tokens: beforeTokens,
+    rendered_prompt_delivered_tokens: afterTokens,
+    rendered_prompt_delta_tokens: promptDeltaTokens,
+    tokenizer: tokenGate.tokenizer,
+    error_observation: null,
   };
 }
 
@@ -801,6 +1120,66 @@ export function resolvePlanQuietNoopEligibility(plan: JsonObject): {
     (workCheck?.explicitly_allowed ?? false) || (envCheck?.explicitly_allowed ?? false);
   const quietNoopAllowed = !mustAttempt && !explicitlyForbidden && explicitlyAllowed;
   return {must_attempt: mustAttempt, quiet_noop_allowed: quietNoopAllowed, source};
+}
+
+const QUIET_VOLATILE_STATE_KEYS = new Set([
+  "projection_envelope",
+  "contract_binding",
+  "heartbeat_receipt",
+  "turn_instance_id",
+  "source_decision_hash",
+  "detail_ref",
+  "cold_path_detail",
+  "recheck_after_seconds",
+  "frontier_recheck_after_seconds",
+  "seconds_until_due",
+  "observed_at",
+  "served_at",
+  "last_read_at",
+  "age_seconds",
+  "staleness_seconds",
+]);
+
+function stripVolatileQuietFields(value: unknown): unknown {
+  if (Array.isArray(value)) {
+    return value.map(stripVolatileQuietFields);
+  }
+  if (value && typeof value === "object") {
+    const obj = value as Record<string, unknown>;
+    const sorted: Record<string, unknown> = {};
+    for (const key of Object.keys(obj).sort()) {
+      if (QUIET_VOLATILE_STATE_KEYS.has(key)) continue;
+      sorted[key] = stripVolatileQuietFields(obj[key]);
+    }
+    return sorted;
+  }
+  return value;
+}
+
+export function computeQuietTurnStateDigest(rawRequest: JsonObject): JsonObject {
+  const goalId = requireNonEmptyString(rawRequest.goal_id, "goal_id");
+  const agentId = typeof rawRequest.agent_id === "string" ? rawRequest.agent_id : "";
+  const workContract = jsonObject(rawRequest.work_contract);
+  const turnEnvelope = jsonObject(rawRequest.turn_envelope);
+  const route = jsonObject(rawRequest.route);
+  const contractForDigest = workContract ?? turnEnvelope ?? {};
+  const eligibility = resolvePlanQuietNoopEligibility({
+    ...(workContract !== null ? {work_contract: workContract} : {}),
+    ...(turnEnvelope !== null ? {turn_envelope: turnEnvelope} : {}),
+  });
+  const canonicalPayload = stripVolatileQuietFields({
+    goal_id: goalId,
+    agent_id: agentId,
+    route,
+    work_contract: contractForDigest,
+  });
+  const state_digest = sha256Hex(JSON.stringify(canonicalPayload));
+  return {
+    state_digest,
+    must_attempt: eligibility.must_attempt,
+    quiet_noop_allowed: eligibility.quiet_noop_allowed,
+    source: eligibility.source,
+  };
 }
 
 export function evaluateQuietTurn(rawRequest: JsonObject): JsonObject {

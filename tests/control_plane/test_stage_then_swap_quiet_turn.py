@@ -181,8 +181,8 @@ def test_turn_epoch_reset_prefetch_file_sqlite_once_only_replay_and_savings(
     runner, validator = _write_generic_host_and_validator(tmp_path, seen_log)
     route = ["--registry", str(registry), "--runtime-root", str(runtime)]
 
-    # Create a large capture (>4KB noisy raw turns + compact selected summary).
-    raw_history = [{"turn": idx, "log": f"verbose exploratory tool output row {idx} " * 4} for idx in range(25)]
+    # Create a large capture (>10KB noisy raw turns + compact selected summary) clearing token & cold-prefill gate.
+    raw_history = [{"turn": idx, "log": f"verbose exploratory tool output row {idx} " * 4} for idx in range(60)]
     capture_payload = {
         "ok": True,
         "summary": {"next_probe": "verify solver parity", "blocker_count": 0},
@@ -971,9 +971,34 @@ def test_committed_turn_replay_with_altered_epoch_prefetch_never_reexecutes_and_
 
     project, runtime, registry = _write_live_fixture(tmp_path)
     route = ["--registry", str(registry), "--runtime-root", str(runtime)]
+    baseline_a = tmp_path / "baseline_a.json"
+    baseline_a_raw = json.dumps(
+        {
+            "summary": "concise summary",
+            "exploratory_history": [
+                {"step": i, "detail": f"verbose raw exploratory log line {i} " * 5}
+                for i in range(60)
+            ],
+        },
+        separators=(",", ":"),
+    )
+    baseline_a.write_text(baseline_a_raw, encoding="utf-8")
+    baseline_a_sha = hashlib.sha256(baseline_a_raw.encode("utf-8")).hexdigest()
     probe_a = tmp_path / "probe_a.json"
     probe_a.write_text(
-        json.dumps({"summary": "concise summary", "padding": "z" * 4000}), encoding="utf-8"
+        json.dumps(
+            {
+                "ok": True,
+                "schema_version": "context_capture_selection_page_v1",
+                "sha256": baseline_a_sha,
+                "offset": 0,
+                "next_offset": None,
+                "total_bytes": len('{"summary":"concise summary"}'),
+                "eof": True,
+                "content": '{"summary":"concise summary"}',
+            }
+        ),
+        encoding="utf-8",
     )
     probe_b = tmp_path / "probe_b.txt"
     probe_b.write_text("completely different command probe", encoding="utf-8")
@@ -1078,7 +1103,8 @@ def test_committed_turn_replay_with_altered_epoch_prefetch_never_reexecutes_and_
         "enabled": True,
         "context_epoch": "epoch-replay-lock",
         "prefetch_command": ["cat", str(probe_a)],
-        "baseline_bytes": 16384,
+        "source_ref": {"path": str(baseline_a), "sha256": baseline_a_sha},
+        "baseline_bytes": len(baseline_a_raw.encode("utf-8")),
         "timeout_ms": 2000,
         "max_output_bytes": 8192,
     }
@@ -1086,7 +1112,8 @@ def test_committed_turn_replay_with_altered_epoch_prefetch_never_reexecutes_and_
         "enabled": True,
         "context_epoch": "epoch-replay-lock",
         "prefetch_command": ["cat", str(probe_b)],
-        "baseline_bytes": 16384,
+        "source_ref": {"path": str(baseline_a), "sha256": baseline_a_sha},
+        "baseline_bytes": len(baseline_a_raw.encode("utf-8")),
         "timeout_ms": 2000,
         "max_output_bytes": 8192,
     }
@@ -2050,3 +2077,368 @@ def test_quiet_turn_skip_single_store_crash_healing_and_fail_closed_conflicts(
             quiet_turn=qt_cfg,
         )
     assert admit_calls["n"] == 1 and len(seen_hosts) == 1
+
+
+def test_stage_then_swap_token_gate_blocks_byte_shrink_when_tokens_grow_or_fail_cold_prefill(
+    tmp_path: Path,
+) -> None:
+    """PR #9213 P2 #1: gate EpochReset on verifiable token net savings minus cold-prefill amortization."""
+    from loopx.control_plane.turn_driver.codex_cli import _prompt
+    from loopx.control_plane.turn_driver.epoch_prefetch import (
+        apply_turn_epoch_prefetch_to_request,
+        count_verifiable_tokens,
+    )
+    from loopx.control_plane.turn_driver.executor import build_loopx_turn_host_request
+
+    project, runtime, registry = _write_live_fixture(tmp_path, provider="file")
+    seen_log = tmp_path / "cf_seen.json"
+    runner, validator = _write_generic_host_and_validator(tmp_path, seen_log)
+    route = ["--registry", str(registry), "--runtime-root", str(runtime)]
+    c, plan = _invoke_cli(
+        route,
+        [
+            "turn",
+            "plan",
+            "--goal-id",
+            "loopx-turn-fixture",
+            "--agent-id",
+            "codex-fixture",
+            "--turn-instance-id",
+            "token-gate-cf-1",
+            "--host",
+            "generic-cli",
+            "--execution-mode",
+            "isolated-headless",
+            "--scheduler-owner",
+            "outer_controller",
+            "--include-transaction-detail",
+        ],
+    )
+    assert c == 0, plan
+
+    # 1. Exact counterfactual: low-token-density exploratory_context + high-token-density prefetched observation.
+    # Rendered prompt UTF-8 bytes DROP (~25.5 KB -> ~22.6 KB) while o200k_base tokens GROW (~5,380 -> ~5,830)!
+    raw_req = build_loopx_turn_host_request(plan)
+    raw_req["exploratory_context"] = {"notes": "exploration " * 360}
+    raw_prompt = _prompt(raw_req)
+    raw_bytes = len(raw_prompt.encode("utf-8"))
+    raw_tok_pair = count_verifiable_tokens(raw_prompt)
+    assert raw_tok_pair is not None
+    raw_tokens, tok_meta = raw_tok_pair
+    assert tok_meta["encoding"] == "o200k_base"
+    assert 25_000 <= raw_bytes <= 26_000 and 5_200 <= raw_tokens <= 5_600
+
+    dense_obs = " ".join(f"{i % 10}{(i * 7) % 10}!" for i in range(230))
+    dense_hydrated = (
+        "[Stage-then-Swap EpochReset Receipt | trust=tool]\n"
+        "context_epoch: epoch-cf-1\n--- prefetched_output ---\n" + dense_obs
+    )
+    dense_receipt = {
+        "schema_version": "loopx_epoch_prefetch_receipt_v0",
+        "operator": "EpochReset",
+        "status": "committed",
+        "trust_level": "tool",
+        "context_epoch": "epoch-cf-1",
+        "source_ref": None,
+        "header_fields": {"failure_facts": ["earlier check failed"], "open_obligations": ["keep raw"]},
+        "hydrated_text": dense_hydrated,
+        "baseline_bytes": 4300,
+        "bytes_saved": 2500,
+        "net_savings_bytes": 2500,
+        "round_trips_saved": 1,
+        "replayed": False,
+    }
+    blocked = apply_turn_epoch_prefetch_to_request(
+        raw_req, dense_receipt, replace_exploratory_context=True,
+    )
+    blocked_ep = blocked["epoch_prefetch"]
+    assert blocked_ep["operator"] == "KeepRaw"
+    assert blocked_ep["fallback_reason"] == "negative_net_savings"
+    assert blocked_ep["bytes_saved"] == 0
+    assert blocked_ep["round_trips_saved"] == 0
+    assert blocked_ep["rendered_prompt_baseline_bytes"] == raw_bytes
+    assert blocked_ep["rendered_prompt_delivered_bytes"] < raw_bytes
+    assert blocked_ep["rendered_prompt_delta_bytes"] < -1500
+    assert blocked_ep["rendered_prompt_baseline_tokens"] == raw_tokens
+    assert blocked_ep["rendered_prompt_delivered_tokens"] > raw_tokens
+    assert blocked_ep["rendered_prompt_delta_tokens"] > 300
+    assert blocked_ep["net_savings_tokens"] < 0
+    assert blocked["exploratory_context"] == raw_req["exploratory_context"]
+    assert dense_hydrated not in _prompt(blocked)
+
+    # 2. Marginal positive token savings (~120 tokens) that fail cold-prefill amortization (~265 tokens) -> KeepRaw!
+    marginal_obs = " ".join(f"item{i}" for i in range(110))
+    marginal_receipt = {
+        **dense_receipt,
+        "hydrated_text": (
+            "[Stage-then-Swap EpochReset Receipt | trust=tool]\n"
+            "context_epoch: epoch-cf-marginal\n--- prefetched_output ---\n" + marginal_obs
+        ),
+    }
+    marginal_res = apply_turn_epoch_prefetch_to_request(
+        raw_req, marginal_receipt, replace_exploratory_context=True,
+    )
+    marginal_ep = marginal_res["epoch_prefetch"]
+    assert marginal_ep["operator"] == "KeepRaw"
+    assert marginal_ep["fallback_reason"] == "negative_net_savings"
+    assert 0 < marginal_ep["net_savings_tokens"] < marginal_ep["cold_prefill_amortization_tokens"]
+    assert marginal_ep["amortized_net_savings_tokens"] < marginal_ep["min_net_savings_tokens"]
+
+    # 3. Missing/failing token estimator OR unverified external baseline (bytes-only without source_ref) -> KeepRaw!
+    failing_est = apply_turn_epoch_prefetch_to_request(
+        raw_req,
+        dense_receipt,
+        replace_exploratory_context=True,
+        token_counter=lambda _text: -1,
+    )
+    assert failing_est["epoch_prefetch"]["operator"] == "KeepRaw"
+    assert failing_est["epoch_prefetch"]["fallback_reason"] == "token_estimation_unavailable"
+
+    no_source_req = build_loopx_turn_host_request(plan)
+    unverified_ext = apply_turn_epoch_prefetch_to_request(
+        no_source_req,
+        {
+            **dense_receipt,
+            "hydrated_text": "[Stage-then-Swap EpochReset Receipt | trust=tool]\ncontext_epoch: e-ext\n--- prefetched_output ---\nOK",
+            "baseline_bytes": 16000,
+        },
+        replace_exploratory_context=False,
+    )
+    assert unverified_ext["epoch_prefetch"]["operator"] == "KeepRaw"
+    assert unverified_ext["epoch_prefetch"]["fallback_reason"] == "token_estimation_unavailable"
+
+    # 4. Genuine net-token-saving contrast meeting threshold + cold-prefill amortization -> EpochReset!
+    concise_hydrated = (
+        "[Stage-then-Swap EpochReset Receipt | trust=tool]\n"
+        "context_epoch: epoch-cf-ok\n--- prefetched_output ---\nSUMMARY_OK"
+    )
+    genuine_receipt = {
+        **dense_receipt,
+        "hydrated_text": concise_hydrated,
+    }
+    # Use a wider low-density exploratory section (~1,000 tokens) so net savings clear cold-prefill amortization (~255).
+    wide_req = build_loopx_turn_host_request(plan)
+    wide_req["exploratory_context"] = [
+        {"turn": i, "summary": f"verbose exploratory tool output row {i} " * 4}
+        for i in range(30)
+    ]
+    genuine = apply_turn_epoch_prefetch_to_request(
+        wide_req, genuine_receipt, replace_exploratory_context=True,
+    )
+    genuine_ep = genuine["epoch_prefetch"]
+    assert genuine_ep["operator"] == "EpochReset"
+    assert genuine_ep["bytes_saved"] > 0
+    assert genuine_ep["net_savings_tokens"] > 500
+    assert genuine_ep["cold_prefill_amortization_tokens"] > 0
+    assert genuine_ep["amortized_net_savings_tokens"] >= genuine_ep["min_net_savings_tokens"]
+    assert genuine_ep["tokenizer"]["encoding"] == "o200k_base"
+    delivered_prompt = _prompt(genuine)
+    assert len(delivered_prompt.encode("utf-8")) == genuine_ep["rendered_prompt_delivered_bytes"]
+    assert count_verifiable_tokens(delivered_prompt)[0] == genuine_ep["rendered_prompt_delivered_tokens"]
+
+    # 5. End-to-end real CLI run where capture shrinks bytes (~4.6 KB -> ~1.5 KB) yet dense probe grows tokens!
+    cap_low_density = tmp_path / "low_density_capture.json"
+    cap_low_raw = json.dumps({"summary": "exploration " * 380}, separators=(",", ":"))
+    cap_low_density.write_text(cap_low_raw, encoding="utf-8")
+    cap_low_sha = hashlib.sha256(cap_low_raw.encode("utf-8")).hexdigest()
+    dense_page = tmp_path / "dense_page.json"
+    dense_page.write_text(
+        json.dumps(
+            {
+                "ok": True,
+                "schema_version": "context_capture_selection_page_v1",
+                "sha256": cap_low_sha,
+                "offset": 0,
+                "next_offset": None,
+                "total_bytes": len(dense_obs.encode("utf-8")),
+                "eof": True,
+                "content": dense_obs,
+            }
+        ),
+        encoding="utf-8",
+    )
+    code_cli, res_cli = _invoke_cli(
+        route,
+        [
+            "turn",
+            "run-once",
+            "--goal-id",
+            "loopx-turn-fixture",
+            "--agent-id",
+            "codex-fixture",
+            "--turn-instance-id",
+            "cli-token-gate-cf",
+            "--host",
+            "generic-cli",
+            "--project",
+            str(project),
+            "--host-adapter-request-schema",
+            "loopx_turn_host_request_v1",
+            "--host-adapter-command-json",
+            json.dumps([sys.executable, str(runner)]),
+            "--validation-command-json",
+            json.dumps([sys.executable, str(validator)]),
+            "--epoch-prefetch-json",
+            json.dumps(
+                {
+                    "enabled": True,
+                    "context_epoch": "epoch-cli-cf",
+                    "prefetch_command": ["cat", str(dense_page)],
+                    "source_ref": {"path": str(cap_low_density), "sha256": cap_low_sha},
+                    "baseline_bytes": len(cap_low_raw.encode("utf-8")),
+                    "timeout_ms": 2000,
+                    "max_output_bytes": 4096,
+                }
+            ),
+            "--no-global-sync",
+            "--execute",
+        ],
+    )
+    assert code_cli == 0, res_cli
+    assert res_cli["epoch_prefetch"]["operator"] == "KeepRaw"
+    assert res_cli["epoch_prefetch"]["bytes_saved"] == 0
+    assert res_cli["epoch_prefetch"]["round_trips_saved"] == 0
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_cli_quiet_turn_wait_route_persists_skip_replays_and_preserves_default_off(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
+) -> None:
+    """PR #9213 P2 #2: pure CLI `--quiet-turn` on idle non-due monitor skips, persists, replays, and preserves default-off."""
+    import time as _time
+
+    if provider == "sqlite":
+        isolate_sqlite_runtime(tmp_path, monkeypatch)
+    project, runtime, registry = _write_live_fixture(tmp_path, provider=provider)
+    _switch_fixture_to_idle_monitor(registry, runtime)
+    seen_log = tmp_path / "cli_quiet_host_seen.json"
+    runner, validator = _write_generic_host_and_validator(tmp_path, seen_log)
+    route = ["--registry", str(registry), "--runtime-root", str(runtime)]
+
+    def _cli_run_once(turn_instance_id: str, *, quiet: bool, host: str = "generic-cli") -> tuple[int, dict]:
+        args = [
+            "turn",
+            "run-once",
+            "--goal-id",
+            "loopx-turn-fixture",
+            "--agent-id",
+            "codex-fixture",
+            "--turn-instance-id",
+            turn_instance_id,
+            "--host",
+            host,
+            "--project",
+            str(project),
+            "--no-global-sync",
+            "--execute",
+        ]
+        if host == "generic-cli":
+            args.extend([
+                "--host-adapter-request-schema",
+                "loopx_turn_host_request_v1",
+                "--host-adapter-command-json",
+                json.dumps([sys.executable, str(runner)]),
+                "--validation-command-json",
+                json.dumps([sys.executable, str(validator)]),
+            ])
+        if quiet:
+            args.append("--quiet-turn")
+        return _invoke_cli(route, args)
+
+    # 1. Default-off (without --quiet-turn) preserves exact existing refusal on wait route.
+    c_off, out_off = _cli_run_once("cli-wait-default-off", quiet=False)
+    assert c_off == 1
+    assert out_off.get("ok") is False
+    assert "LoopX Turn route is not host executable" in str(out_off.get("error") or out_off.get("reason"))
+    assert not seen_log.exists()
+
+    # 2. First pure CLI --quiet-turn observation establishes stable authoritative baseline digest cleanly.
+    c_seed, out_seed = _cli_run_once("cli-wait-baseline", quiet=True)
+    assert c_seed == 0, out_seed
+    assert out_seed["ok"] is True
+    assert out_seed["status"] == "stopped"
+    assert out_seed["quota_slot_spend_count"] == 0
+    assert out_seed["effects"]["host_invoked"] is False
+    assert out_seed["quiet_turn"]["skipped"] is False
+    assert out_seed["quiet_turn"]["state_changed"] is True
+    assert not seen_log.exists()
+
+    # Cross a wall-clock second to verify volatile projection_envelope timestamps never break unchanged state digest!
+    _time.sleep(1.1)
+
+    # 3. Run 1 via pure CLI --quiet-turn on unchanged idle monitor plan: skips Host & persists skip receipt!
+    c_run1, out_run1 = _cli_run_once("cli-wait-skip-1", quiet=True)
+    assert c_run1 == 0, out_run1
+    assert out_run1["ok"] is True
+    assert out_run1["status"] == "skipped"
+    assert out_run1["replayed"] is False
+    assert out_run1["quota_slot_spend_count"] == 0
+    assert out_run1["effects"]["host_invoked"] is False
+    assert out_run1["quiet_turn"]["skipped"] is True
+    assert out_run1["quiet_turn"]["zero_tax"] is True
+    assert not seen_log.exists()
+
+    turn_key = out_run1["resume_turn_key"]
+    goal_root = runtime / "goals" / "loopx-turn-fixture"
+    skip_file = goal_root / "quiet_turn" / "skips" / f"{hashlib.sha256(turn_key.encode('utf-8')).hexdigest()}.json"
+    sqlite_db = goal_root / "turn_prefetch_state.sqlite"
+    assert skip_file.is_file()
+    orig_skip_bytes = skip_file.read_bytes()
+    orig_skip_mtime = skip_file.stat().st_mtime_ns
+    assert sqlite_db.is_file()
+    with closing(sqlite3.connect(sqlite_db, timeout=5.0)) as conn:
+        rows_after_run1 = conn.execute(
+            "SELECT turn_key, scope_key, state_digest, receipt_json, recorded_at FROM quiet_turn_skips ORDER BY turn_key"
+        ).fetchall()
+    assert len(rows_after_run1) == 1
+    assert not turn_journal_path(runtime, goal_id="loopx-turn-fixture", turn_key=turn_key).exists()
+
+    # 4. Run 2 via pure CLI --quiet-turn (same turn identity): replays skipped with replayed=True!
+    c_run2, out_run2 = _cli_run_once("cli-wait-skip-1", quiet=True)
+    assert c_run2 == 0, out_run2
+    assert out_run2["ok"] is True
+    assert out_run2["status"] == "skipped"
+    assert out_run2["replayed"] is True
+    assert out_run2["quiet_turn"]["skipped"] is True
+    assert out_run2["quiet_turn"]["replayed"] is True
+    assert out_run2["effects"]["host_invoked"] is False
+    assert skip_file.read_bytes() == orig_skip_bytes
+    assert skip_file.stat().st_mtime_ns == orig_skip_mtime
+    assert not seen_log.exists()
+
+    # 5. Also verify default codex-cli host path (no --host-adapter-command-json) baseline -> skip -> replay!
+    c_codex_base, out_codex_base = _cli_run_once("cli-wait-codex-base", quiet=True, host="codex-cli")
+    assert c_codex_base == 0, out_codex_base
+    assert out_codex_base["status"] == "stopped"
+    assert out_codex_base["quiet_turn"]["skipped"] is False
+    c_codex, out_codex = _cli_run_once("cli-wait-codex-1", quiet=True, host="codex-cli")
+    assert c_codex == 0, out_codex
+    assert out_codex["status"] == "skipped"
+    assert out_codex["replayed"] is False
+    c_codex2, out_codex2 = _cli_run_once("cli-wait-codex-1", quiet=True, host="codex-cli")
+    assert c_codex2 == 0, out_codex2
+    assert out_codex2["status"] == "skipped"
+    assert out_codex2["replayed"] is True
+
+    # 6. Default-off on a fresh turn identity WITHOUT --quiet-turn STILL refuses cleanly!
+    c_off2, out_off2 = _cli_run_once("cli-wait-default-off-2", quiet=False)
+    assert c_off2 == 1
+    assert out_off2.get("ok") is False
+    assert "LoopX Turn route is not host executable" in str(out_off2.get("error") or out_off2.get("reason"))
+
+    # 7. Real state change (adding an open advancement Todo) breaks unchanged skip & invokes Host!
+    add_goal_todo(
+        registry_path=registry,
+        runtime_root_arg=str(runtime),
+        goal_id="loopx-turn-fixture",
+        role="agent",
+        text="Actionable task unblocks active work.",
+        task_class="advancement_task",
+        claimed_by="codex-fixture",
+    )
+    c_work, out_work = _cli_run_once("cli-wait-unblocked", quiet=True)
+    assert c_work == 0, out_work
+    assert out_work["status"] == "committed"
+    assert out_work["quiet_turn"]["skipped"] is False
+    assert out_work["quiet_turn"]["quiet_noop_allowed"] is False
+    assert seen_log.is_file() and len(json.loads(seen_log.read_text(encoding="utf-8"))) == 1

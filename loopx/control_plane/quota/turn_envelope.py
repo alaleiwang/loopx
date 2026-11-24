@@ -543,6 +543,10 @@ def evaluate_epoch_prefetch_swap(
     raw_bytes_read: int = 0,
     prefetched_output: str = "",
     baseline_bytes: int | None = None,
+    baseline_tokens: int | None = None,
+    hydrated_tokens: int | None = None,
+    tokenizer: Mapping[str, Any] | None = None,
+    require_token_gate: bool = False,
     latency_ms: int = 0,
     error_observation: str | None = None,
 ) -> dict[str, Any]:
@@ -562,10 +566,68 @@ def evaluate_epoch_prefetch_swap(
         "prefetched_output": prefetched_output,
         "baseline_bytes": baseline_bytes,
         "latency_ms": latency_ms,
+        "require_token_gate": require_token_gate,
     }
+    if baseline_tokens is not None:
+        payload["baseline_tokens"] = baseline_tokens
+    if hydrated_tokens is not None:
+        payload["hydrated_tokens"] = hydrated_tokens
+    if tokenizer is not None:
+        payload["tokenizer"] = dict(tokenizer)
     if error_observation:
         payload["error_observation"] = error_observation
     return _turn_envelope_result("stage_then_swap_evaluate", **payload)
+
+
+def evaluate_epoch_prefetch_prompt_gate(
+    *,
+    epoch_prefetch: Mapping[str, Any] | None = None,
+    has_inline_exploratory: bool,
+    replace_exploratory_context: bool,
+    rendered_prompt_baseline_bytes: int | None,
+    rendered_prompt_delivered_bytes: int | None,
+    rendered_prompt_baseline_tokens: int | None,
+    rendered_prompt_delivered_tokens: int | None,
+    external_baseline_bytes: int | None = None,
+    external_baseline_tokens: int | None = None,
+    potential_bytes_saved: int | None = None,
+    tokenizer: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Adjudicate EpochReset vs KeepRaw on delivered prompt bytes, tokens, and cold prefill."""
+    payload: dict[str, Any] = {
+        "has_inline_exploratory": has_inline_exploratory,
+        "replace_exploratory_context": replace_exploratory_context,
+        "rendered_prompt_baseline_bytes": rendered_prompt_baseline_bytes,
+        "rendered_prompt_delivered_bytes": rendered_prompt_delivered_bytes,
+        "rendered_prompt_baseline_tokens": rendered_prompt_baseline_tokens,
+        "rendered_prompt_delivered_tokens": rendered_prompt_delivered_tokens,
+        "external_baseline_bytes": external_baseline_bytes,
+        "external_baseline_tokens": external_baseline_tokens,
+        "potential_bytes_saved": potential_bytes_saved,
+        "tokenizer": dict(tokenizer) if tokenizer is not None else None,
+    }
+    if epoch_prefetch is not None:
+        payload["epoch_prefetch"] = dict(epoch_prefetch)
+    return _turn_envelope_result("stage_then_swap_prompt_gate", **payload)
+
+
+def compute_quiet_turn_state_digest(
+    *,
+    goal_id: str,
+    agent_id: str,
+    route: Mapping[str, Any] | None = None,
+    work_contract: Mapping[str, Any] | None = None,
+    turn_envelope: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Compute canonical volatile-free Quiet-Turn state digest and contract eligibility via TS."""
+    payload: dict[str, Any] = {
+        "goal_id": goal_id,
+        "agent_id": agent_id,
+        "route": dict(route) if isinstance(route, Mapping) else None,
+        "work_contract": dict(work_contract) if isinstance(work_contract, Mapping) else None,
+        "turn_envelope": dict(turn_envelope) if isinstance(turn_envelope, Mapping) else None,
+    }
+    return _turn_envelope_result("quiet_turn_state_digest", **payload)
 
 
 def evaluate_quiet_turn(

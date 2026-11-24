@@ -16,6 +16,8 @@ import {
 import { prepareContextDelivery, restoreContextDelivery } from "./context_delivery.ts";
 import { updateNativeContextLifecycle } from "./native_context_lifecycle.ts";
 import {
+  computeQuietTurnStateDigest,
+  evaluateEpochPrefetchPromptGate,
   evaluateEpochPrefetchSwap,
   evaluateQuietTurn,
   planStageThenSwapPrefetch,
@@ -1731,7 +1733,9 @@ export function evaluateTurnEnvelope(value: unknown): JsonObject {
   }
   if (operation === "stage_then_swap_plan") return planStageThenSwapPrefetch(request);
   if (operation === "stage_then_swap_evaluate") return evaluateEpochPrefetchSwap(request);
+  if (operation === "stage_then_swap_prompt_gate") return evaluateEpochPrefetchPromptGate(request);
   if (operation === "quiet_turn_evaluate") return evaluateQuietTurn(request);
+  if (operation === "quiet_turn_state_digest") return computeQuietTurnStateDigest(request);
   if (operation === "context_recovery") return restoreContextDelivery(request, LEGACY_QUOTA_CONTEXT_FIELDS);
   if (operation === "bind_capture") return bindTurnDecisionCapture(request);
   if (operation === "scoped_settlement_identity") return {identity: turnEnvelopeScopedSettlementIdentity(
