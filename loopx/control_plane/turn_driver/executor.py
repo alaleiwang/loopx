@@ -49,15 +49,18 @@ from .driver import (
 )
 from .decision_capture import stage_turn_decision_capture
 from .epoch_prefetch import (
-    assert_no_conflicting_quiet_turn_skip,
     attach_epoch_metadata_to_journal,
     attach_turn_replay_epoch_metadata,
-    commit_turn_quiet_state_after_success,
-    has_quiet_turn_skip_store,
-    maybe_skip_quiet_turn_before_admission,
     prepare_turn_execution_epoch_context,
-    quiet_turn_skip_requested,
-    recover_quiet_turn_skip_receipt,
+    reset_failed_turn_journal_with_epoch_metadata,
+)
+from .quiet_turn_store import (
+    assert_no_conflicting_quiet_turn_skip,
+    commit_turn_quiet_state_after_success,
+    effective_turn_agent_id,
+    maybe_skip_quiet_turn_before_admission,
+    resolve_quiet_wait_or_replay_before_admission,
+    resolve_turn_request_or_quiet_wait,
 )
 from .execution_readback import execution_payload
 from .host_process_transport import run_host_process
@@ -1599,29 +1602,6 @@ def _turn_transport_refusal(
     return None
 
 
-def _reset_failed_turn_journal(
-    journal: dict[str, Any],
-    *,
-    validation_reinvokes_host: bool,
-    epoch_metadata: Mapping[str, Any],
-) -> None:
-    """Reset failed phase fields in-place when retrying an existing Turn journal."""
-    receipt = journal.get("receipt") if isinstance(journal.get("receipt"), dict) else {}
-    if receipt.get("failed_phase") == "validation":
-        if validation_reinvokes_host:
-            journal.pop("host_result", None)
-        journal.pop("result_kind", None)
-        journal["completed_phases"] = (
-            list(TRANSACTION_PHASES[:2]) if isinstance(journal.get("host_result"), dict) else []
-        )
-        journal.pop("task_validation", None)
-        journal.pop("validation_stage", None)
-    for key in ("reason", "receipt", "host_recovery", "host_failure"):
-        journal.pop(key, None)
-    journal["status"] = "in_progress"
-    attach_epoch_metadata_to_journal(journal, epoch_metadata)
-
-
 @single_executor_per_turn_lane(execution_payload)
 def run_loopx_turn_once(
     plan: Mapping[str, Any],
@@ -1666,28 +1646,16 @@ def run_loopx_turn_once(
         plan.get("transaction") if isinstance(plan.get("transaction"), dict) else {}
     )
     settlement_lineage = _ensure_turn_settlement_plan(plan, transaction_plan)
-    route = plan.get("route") if isinstance(plan.get("route"), Mapping) else {}
-    raw_turn_key = transaction_plan.get("turn_key")
-    deferred_quiet_wait_turn_key: str | None = None
-    if (
-        execute
-        and route.get("would_invoke_host") is not True
-        and route.get("kind") == "wait"
-        and isinstance(raw_turn_key, str)
-        and TURN_KEY_RE.fullmatch(raw_turn_key)
-    ):
-        probe_journal_path = turn_journal_path(
-            runtime_root, goal_id=goal_id, turn_key=raw_turn_key
-        )
-        if quiet_turn_skip_requested(
-            quiet_turn, decision_capture_payload
-        ) or has_quiet_turn_skip_store(probe_journal_path, raw_turn_key):
-            deferred_quiet_wait_turn_key = raw_turn_key
-
-    request: dict[str, Any] | None = (
-        None
-        if deferred_quiet_wait_turn_key is not None
-        else build_loopx_turn_host_request(plan)
+    quiet_options = {
+        "epoch_prefetch": epoch_prefetch,
+        "quiet_turn": quiet_turn,
+        "decision_capture_payload": decision_capture_payload,
+    }
+    request, turn_key = resolve_turn_request_or_quiet_wait(
+        plan=plan, transaction_plan=transaction_plan, execute=execute,
+        runtime_root=runtime_root, goal_id=goal_id, quiet_turn=quiet_turn,
+        decision_capture_payload=decision_capture_payload,
+        journal_path_fn=turn_journal_path, request_builder=build_loopx_turn_host_request,
     )
     empty_effects = {
         "host_invoked": False,
@@ -1724,11 +1692,6 @@ def run_loopx_turn_once(
             "executing run-once requires writeback, spend, and scheduler callbacks"
         )
 
-    turn_key = (
-        str(request["turn_key"])
-        if request is not None
-        else str(deferred_quiet_wait_turn_key)
-    )
     journal_path = turn_journal_path(runtime_root, goal_id=goal_id, turn_key=turn_key)
 
     def persist_journal(snapshot: Mapping[str, Any]) -> None:
@@ -1784,20 +1747,9 @@ def run_loopx_turn_once(
                 plan, request = recorded_plan, build_loopx_turn_host_request(recorded_plan)
             elif request is None:
                 request = build_loopx_turn_host_request(plan)
-            if settlement_lineage is not None:
-                agent_id = settlement_lineage["agent_id"]
-            else:
-                envelope = (
-                    plan.get("turn_envelope")
-                    if isinstance(plan.get("turn_envelope"), Mapping)
-                    else {}
-                )
-                agent_id = str(envelope.get("agent_id") or "")
+            agent_id = effective_turn_agent_id(plan, settlement_lineage)
             assert_no_conflicting_quiet_turn_skip(
-                journal_path=journal_path,
-                goal_id=goal_id,
-                agent_id=agent_id,
-                turn_key=turn_key,
+                journal_path=journal_path, goal_id=goal_id, agent_id=agent_id, turn_key=turn_key,
             )
             assessment = assess_existing_turn_recovery(
                 journal,
@@ -1817,8 +1769,7 @@ def run_loopx_turn_once(
                     ),
                     plan=plan, request=request, journal_path=journal_path,
                     goal_id=goal_id, agent_id=agent_id, turn_key=turn_key, project=project,
-                    options={"epoch_prefetch": epoch_prefetch, "quiet_turn": quiet_turn, "decision_capture_payload": decision_capture_payload},
-                    existing_journal=journal,
+                    options=quiet_options, existing_journal=journal,
                 )
                 payload.update(recover_post_settlement(
                     plan=plan, post_settlement=post_settlement, journal=journal,
@@ -1828,34 +1779,16 @@ def run_loopx_turn_once(
                 )
                 return payload
             request = require_turn_recovery_continuation(assessment)
-
-        if journal is None:
-            if (
-                quiet_replay_payload := recover_quiet_turn_skip_receipt(
-                    plan=plan,
-                    journal_path=journal_path,
-                    goal_id=goal_id,
-                    turn_key=turn_key,
-                    settlement_lineage=settlement_lineage,
-                    host_projection=host_projection,
-                    empty_effects=empty_effects,
-                    payload_builder=execution_payload,
-                )
-            ) is not None:
-                return quiet_replay_payload
-            if request is None:
-                if needs_host and goal_admission is not None:
-                    goal_admission.require_current()
-                if (
-                    quiet_skip_payload := maybe_skip_quiet_turn_before_admission(
-                        plan=plan, journal_path=journal_path, goal_id=goal_id, turn_key=turn_key,
-                        settlement_lineage=settlement_lineage, host_projection=host_projection,
-                        empty_effects=empty_effects, payload_builder=execution_payload,
-                        options={"epoch_prefetch": epoch_prefetch, "quiet_turn": quiet_turn, "decision_capture_payload": decision_capture_payload},
-                    )
-                ) is not None:
-                    return quiet_skip_payload
-                request = build_loopx_turn_host_request(plan)
+        else:
+            quiet_early, request = resolve_quiet_wait_or_replay_before_admission(
+                plan=plan, request=request, journal_path=journal_path,
+                goal_id=goal_id, turn_key=turn_key, settlement_lineage=settlement_lineage,
+                host_projection=host_projection, empty_effects=empty_effects,
+                needs_host=needs_host, goal_admission=goal_admission, options=quiet_options,
+                payload_builder=execution_payload, request_builder=build_loopx_turn_host_request,
+            )
+            if quiet_early is not None:
+                return quiet_early
 
         assert request is not None
         if needs_host and goal_admission is not None:
@@ -1869,16 +1802,11 @@ def run_loopx_turn_once(
                 plan, {"status": "unavailable", "host": host_projection, "reason": reason},
                 execute=True, replayed=False, effects=empty_effects,
             )
-        if (
-            journal is None
-            and needs_host
-            and (quiet_skip_payload := maybe_skip_quiet_turn_before_admission(
-                plan=plan, journal_path=journal_path, goal_id=goal_id, turn_key=turn_key,
-                settlement_lineage=settlement_lineage, host_projection=host_projection,
-                empty_effects=empty_effects, payload_builder=execution_payload,
-                options={"epoch_prefetch": epoch_prefetch, "quiet_turn": quiet_turn, "decision_capture_payload": decision_capture_payload},
-            )) is not None
-        ):
+        if journal is None and needs_host and (quiet_skip_payload := maybe_skip_quiet_turn_before_admission(
+            plan=plan, journal_path=journal_path, goal_id=goal_id, turn_key=turn_key,
+            settlement_lineage=settlement_lineage, host_projection=host_projection,
+            empty_effects=empty_effects, payload_builder=execution_payload, options=quiet_options,
+        )) is not None:
             return quiet_skip_payload
         capture = stage_turn_decision_capture(
             journal["plan"] if journal is not None else plan, journal_path=journal_path,
@@ -1924,7 +1852,7 @@ def run_loopx_turn_once(
             plan=plan, request=request, journal_path=journal_path,
             goal_id=goal_id, turn_key=turn_key, project=project,
             settlement_lineage=settlement_lineage,
-            options={"epoch_prefetch": epoch_prefetch, "quiet_turn": quiet_turn, "decision_capture_payload": decision_capture_payload},
+            options=quiet_options,
             existing_journal=journal, capture=capture, needs_host=needs_host,
         )
         if journal is not None and recovery_decision is not None:
@@ -1934,8 +1862,11 @@ def run_loopx_turn_once(
             persist_journal(journal)
 
         if journal and journal.get("status") == "failed":
-            _reset_failed_turn_journal(
-                journal, validation_reinvokes_host=validation_reinvokes_host, epoch_metadata=epoch_metadata,
+            reset_failed_turn_journal_with_epoch_metadata(
+                journal,
+                validation_reinvokes_host=validation_reinvokes_host,
+                completed_prefix=list(TRANSACTION_PHASES[:2]),
+                epoch_metadata=epoch_metadata,
             )
             persist_journal(journal)
         reserved_start = admission is not None and admission.get("reserved") is True
@@ -2047,7 +1978,7 @@ def run_loopx_turn_once(
             )
         commit_turn_quiet_state_after_success(
             settled=settled, epoch_metadata=epoch_metadata, plan=plan,
-            journal_path=journal_path, goal_id=goal_id, settlement_lineage=settlement_lineage,
-            options={"epoch_prefetch": epoch_prefetch, "quiet_turn": quiet_turn, "decision_capture_payload": decision_capture_payload},
+            journal_path=journal_path, goal_id=goal_id,
+            settlement_lineage=settlement_lineage, options=quiet_options,
         )
         return finish_recovery(settled)

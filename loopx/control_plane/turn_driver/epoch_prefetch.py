@@ -8,9 +8,6 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 from contextlib import closing
-from dataclasses import dataclass
-from datetime import UTC, datetime
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -24,41 +21,28 @@ from typing import Any
 from ...file_lock import exclusive_file_lock
 from ..quota.turn_envelope import (
     evaluate_epoch_prefetch_swap,
-    evaluate_quiet_turn,
     plan_stage_then_swap_prefetch,
+)
+from .quiet_turn_store import (
+    QUIET_TURN_SKIP_SCHEMA_VERSION as QUIET_TURN_SKIP_SCHEMA_VERSION,
+    QUIET_TURN_STATE_SCHEMA_VERSION as QUIET_TURN_STATE_SCHEMA_VERSION,
+    atomic_write_json as _atomic_write_json,
+    commit_quiet_turn_state as commit_quiet_turn_state,
+    commit_turn_quiet_state_after_success as commit_turn_quiet_state_after_success,
+    effective_turn_agent_id as _effective_agent_id,
+    init_turn_prefetch_sqlite_db as _init_sqlite_db,
+    is_turn_option_enabled as _is_turn_option_enabled,
+    maybe_skip_quiet_turn_before_admission as maybe_skip_quiet_turn_before_admission,
+    now_iso as _now_iso,
+    quiet_turn_target_params as _quiet_turn_target_params,
+    resolve_codex_context_quiet_turn_hook as resolve_codex_context_quiet_turn_hook,
+    resolve_quiet_turn_metadata as resolve_quiet_turn_metadata,
+    sha256_text as _sha256_text,
 )
 
 EPOCH_PREFETCH_SCHEMA_VERSION = "loopx_epoch_prefetch_state_v0"
-QUIET_TURN_STATE_SCHEMA_VERSION = "loopx_quiet_turn_state_v0"
-QUIET_TURN_SKIP_SCHEMA_VERSION = "loopx_quiet_turn_skip_receipt_v0"
 _HARD_WIRE_DRAIN_MULTIPLIER = 4
 _MIN_HARD_WIRE_DRAIN_BYTES = 262_144
-
-
-def _now_iso() -> str:
-    return datetime.now(UTC).isoformat().replace("+00:00", "Z")
-
-
-def _sha256_text(text: str) -> str:
-    return hashlib.sha256(text.encode("utf-8")).hexdigest()
-
-
-def _atomic_write_json(path: Path, payload: Mapping[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    raw = (
-        json.dumps(dict(payload), ensure_ascii=False, sort_keys=True, indent=2)
-        + "\n"
-    ).encode("utf-8")
-    temporary = path.with_name(f".{path.name}.tmp-{os.getpid()}")
-    descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    try:
-        with os.fdopen(descriptor, "wb") as stream:
-            stream.write(raw)
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(temporary, path)
-    finally:
-        temporary.unlink(missing_ok=True)
 
 
 def _utf8_prefix(data: bytes, max_bytes: int) -> tuple[str, bool]:
@@ -215,48 +199,6 @@ def _record_identity_key(
         separators=(",", ":"),
     )
     return _sha256_text(payload)
-
-
-def _init_sqlite_db(connection: sqlite3.Connection) -> None:
-    connection.execute("PRAGMA busy_timeout = 5000")
-    connection.execute("PRAGMA journal_mode = WAL")
-    connection.execute("PRAGMA synchronous = FULL")
-    connection.execute(
-        """
-        CREATE TABLE IF NOT EXISTS epoch_prefetch_records (
-          scope_key TEXT NOT NULL,
-          context_epoch TEXT NOT NULL,
-          command_sha256 TEXT NOT NULL,
-          source_sha256 TEXT NOT NULL,
-          receipt_sha256 TEXT NOT NULL,
-          operator TEXT NOT NULL,
-          record_json TEXT NOT NULL,
-          created_at TEXT NOT NULL,
-          PRIMARY KEY (scope_key, context_epoch, command_sha256, source_sha256)
-        )
-        """
-    )
-    connection.execute(
-        """
-        CREATE TABLE IF NOT EXISTS quiet_turn_state (
-          scope_key TEXT PRIMARY KEY,
-          state_digest TEXT NOT NULL,
-          metadata_json TEXT NOT NULL,
-          updated_at TEXT NOT NULL
-        )
-        """
-    )
-    connection.execute(
-        """
-        CREATE TABLE IF NOT EXISTS quiet_turn_skips (
-          turn_key TEXT PRIMARY KEY,
-          scope_key TEXT NOT NULL,
-          state_digest TEXT,
-          receipt_json TEXT NOT NULL,
-          recorded_at TEXT NOT NULL
-        )
-        """
-    )
 
 
 def _read_sqlite_record(
@@ -643,193 +585,6 @@ def resolve_or_execute_epoch_prefetch(
         }
 
 
-def _persist_quiet_turn_state(
-    *,
-    scope_key: str,
-    file_path: Path | None,
-    sqlite_path: Path | None,
-    state_digest: str,
-    metadata: Mapping[str, Any],
-) -> None:
-    state_payload = {
-        "schema_version": QUIET_TURN_STATE_SCHEMA_VERSION,
-        "scope_key": scope_key,
-        "state_digest": state_digest,
-        "metadata": dict(metadata),
-        "updated_at": _now_iso(),
-    }
-    if file_path is not None:
-        _atomic_write_json(file_path, state_payload)
-    if sqlite_path is not None:
-        sqlite_path.parent.mkdir(parents=True, exist_ok=True)
-        with closing(sqlite3.connect(sqlite_path, timeout=5.0, isolation_level=None)) as connection:
-            _init_sqlite_db(connection)
-            connection.execute("BEGIN IMMEDIATE")
-            try:
-                connection.execute(
-                    """
-                    INSERT INTO quiet_turn_state (scope_key, state_digest, metadata_json, updated_at)
-                    VALUES (?, ?, ?, ?)
-                    ON CONFLICT(scope_key) DO UPDATE SET
-                      state_digest = excluded.state_digest,
-                      metadata_json = excluded.metadata_json,
-                      updated_at = excluded.updated_at
-                    """,
-                    (
-                        scope_key,
-                        state_digest,
-                        json.dumps(dict(metadata), ensure_ascii=False, sort_keys=True),
-                        _now_iso(),
-                    ),
-                )
-                connection.execute("COMMIT")
-            except BaseException:
-                if connection.in_transaction:
-                    connection.execute("ROLLBACK")
-                raise
-
-
-def commit_quiet_turn_state(
-    *,
-    scope_key: str,
-    file_path: Path | None = None,
-    sqlite_path: Path | None = None,
-    state_digest: str,
-    metadata: Mapping[str, Any] | None = None,
-) -> None:
-    """Persist Quiet-Turn state digest in BOTH File and SQLite after Turn settlement."""
-    if not state_digest:
-        return
-    meta = dict(metadata) if isinstance(metadata, Mapping) else evaluate_quiet_turn(
-        enabled=True,
-        quiet_noop_allowed=True,
-        state_changed=True,
-        current_state_digest=state_digest,
-        previous_state_digest=None,
-    )
-    _persist_quiet_turn_state(
-        scope_key=scope_key,
-        file_path=file_path,
-        sqlite_path=sqlite_path,
-        state_digest=state_digest,
-        metadata=meta,
-    )
-
-
-def resolve_quiet_turn_metadata(
-    *,
-    scope_key: str,
-    file_path: Path | None = None,
-    sqlite_path: Path | None = None,
-    enabled: bool = True,
-    quiet_noop_allowed: bool = True,
-    must_attempt: bool = False,
-    state_changed: bool | None = None,
-    current_state_digest: str | None = None,
-    record_if_changed: bool = True,
-    work_contract: Mapping[str, Any] | None = None,
-    turn_envelope: Mapping[str, Any] | None = None,
-) -> dict[str, Any]:
-    """Compute and optionally persist Quiet-Turn zero-tax skip metadata in File & SQLite."""
-    file_digest: str | None = None
-    sqlite_digest: str | None = None
-    corrupt_stores: list[str] = []
-    if current_state_digest is not None:
-        if file_path is not None and file_path.exists():
-            if not file_path.is_file():
-                corrupt_stores.append("file")
-            else:
-                try:
-                    saved = json.loads(file_path.read_text(encoding="utf-8"))
-                    if (
-                        isinstance(saved, dict)
-                        and saved.get("scope_key") == scope_key
-                        and isinstance(saved.get("state_digest"), str)
-                        and saved.get("state_digest")
-                    ):
-                        file_digest = str(saved["state_digest"])
-                    else:
-                        corrupt_stores.append("file")
-                except (OSError, ValueError):
-                    corrupt_stores.append("file")
-        if sqlite_path is not None and sqlite_path.exists():
-            try:
-                with closing(sqlite3.connect(sqlite_path, timeout=5.0)) as connection:
-                    has_table = connection.execute(
-                        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='quiet_turn_state'"
-                    ).fetchone()
-                    if has_table is not None:
-                        row = connection.execute(
-                            "SELECT state_digest FROM quiet_turn_state WHERE scope_key = ?",
-                            (scope_key,),
-                        ).fetchone()
-                        if row is not None:
-                            if isinstance(row[0], str) and row[0]:
-                                sqlite_digest = row[0]
-                            else:
-                                corrupt_stores.append("sqlite")
-            except sqlite3.Error:
-                corrupt_stores.append("sqlite")
-
-    if corrupt_stores:
-        corrupt_meta = evaluate_quiet_turn(
-            enabled=enabled,
-            quiet_noop_allowed=quiet_noop_allowed,
-            must_attempt=must_attempt,
-            state_changed=True,
-            current_state_digest=current_state_digest,
-            previous_state_digest=None,
-            work_contract=work_contract,
-            turn_envelope=turn_envelope,
-        )
-        return {
-            **corrupt_meta,
-            "reason": "state_corrupt",
-            "state_corrupt": True,
-            "corrupt_stores": corrupt_stores,
-        }
-
-    if file_digest is not None and sqlite_digest is not None and file_digest != sqlite_digest:
-        conflict_meta = evaluate_quiet_turn(
-            enabled=enabled,
-            quiet_noop_allowed=quiet_noop_allowed,
-            must_attempt=must_attempt,
-            state_changed=True,
-            current_state_digest=current_state_digest,
-            previous_state_digest=None,
-            work_contract=work_contract,
-            turn_envelope=turn_envelope,
-        )
-        return {
-            **conflict_meta,
-            "reason": "state_conflict",
-            "state_conflict": True,
-            "file_digest": file_digest,
-            "sqlite_digest": sqlite_digest,
-        }
-
-    previous_digest = file_digest if file_digest is not None else sqlite_digest
-    metadata = evaluate_quiet_turn(
-        enabled=enabled,
-        quiet_noop_allowed=quiet_noop_allowed,
-        must_attempt=must_attempt,
-        state_changed=state_changed,
-        current_state_digest=current_state_digest,
-        previous_state_digest=previous_digest,
-        work_contract=work_contract,
-        turn_envelope=turn_envelope,
-    )
-    if record_if_changed and enabled and current_state_digest and not metadata.get("skipped"):
-        _persist_quiet_turn_state(
-            scope_key=scope_key,
-            file_path=file_path,
-            sqlite_path=sqlite_path,
-            state_digest=current_state_digest,
-            metadata=metadata,
-        )
-    return metadata
-
-
 def _turn_epoch_inputs(
     *,
     plan: Mapping[str, Any],
@@ -1052,478 +807,6 @@ def apply_turn_epoch_prefetch_to_request(
     return candidate
 
 
-@dataclass(frozen=True)
-class _QuietTurnTarget:
-    scope_key: str
-    file_path: Path
-    sqlite_path: Path
-    config: dict[str, Any]
-    quiet_noop_allowed: bool
-    must_attempt: bool
-    state_changed: Any
-    state_digest: str
-    work_contract: dict[str, Any] | None
-    turn_envelope: dict[str, Any] | None
-
-
-def _compact_contract_slice(contract: Any) -> dict[str, Any] | None:
-    if not isinstance(contract, Mapping):
-        return None
-    compact: dict[str, Any] = {}
-    for flag in ("must_attempt", "quiet_noop_allowed"):
-        if flag in contract:
-            compact[flag] = contract[flag]
-    interaction = contract.get("interaction_contract")
-    if isinstance(interaction, Mapping):
-        agent_channel = interaction.get("agent_channel")
-        if isinstance(agent_channel, Mapping):
-            compact["interaction_contract"] = {
-                "agent_channel": {
-                    key: agent_channel[key]
-                    for key in ("must_attempt", "quiet_noop_allowed", "delivery_allowed")
-                    if key in agent_channel
-                }
-            }
-    action = contract.get("action")
-    if isinstance(action, Mapping):
-        compact_action = {
-            key: action[key]
-            for key in ("must_attempt", "quiet_noop_allowed", "effective_action")
-            if key in action
-        }
-        if compact_action:
-            compact["action"] = compact_action
-    decision = contract.get("decision")
-    if isinstance(decision, Mapping):
-        compact_decision = _compact_contract_slice(decision)
-        if compact_decision:
-            compact["decision"] = compact_decision
-    return compact
-
-
-def _plan_quiet_contract_inputs(
-    plan: Mapping[str, Any],
-) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
-    work_contract_slice = _compact_contract_slice(plan.get("work_contract"))
-    turn_envelope_slice = _compact_contract_slice(plan.get("turn_envelope"))
-    if work_contract_slice is None and turn_envelope_slice is None:
-        # Fail closed through resolvePlanQuietNoopEligibility when a Turn plan lacks both contracts.
-        return {}, None
-    return work_contract_slice, turn_envelope_slice
-
-
-def _hook_quiet_contract_inputs(
-    *,
-    event: Mapping[str, Any],
-    state: Mapping[str, Any],
-    qt_cfg: Mapping[str, Any],
-) -> tuple[dict[str, Any] | None, dict[str, Any] | None, bool, bool]:
-    raw_work = event.get("work_contract") if "work_contract" in event else state.get("work_contract")
-    raw_env = event.get("turn_envelope") if "turn_envelope" in event else state.get("turn_envelope")
-    work_contract_slice = _compact_contract_slice(raw_work)
-    turn_envelope_slice = _compact_contract_slice(raw_env)
-    must_attempt_opt = qt_cfg.get("must_attempt") is True
-    raw_quiet = qt_cfg.get("quiet_noop_allowed", True)
-    quiet_cap = raw_quiet if isinstance(raw_quiet, bool) else bool(raw_quiet)
-    return work_contract_slice, turn_envelope_slice, must_attempt_opt, quiet_cap
-
-
-def _quiet_turn_target_params(
-    *,
-    plan: Mapping[str, Any],
-    goal_id: str,
-    agent_id: str,
-    goal_state_root: Path,
-    effective_quiet: Any,
-) -> _QuietTurnTarget:
-    qt_cfg = dict(effective_quiet) if isinstance(effective_quiet, Mapping) else {}
-    work_contract_slice, turn_envelope_slice = _plan_quiet_contract_inputs(plan)
-    raw_quiet = qt_cfg.get("quiet_noop_allowed", True)
-    quiet_cap = raw_quiet if isinstance(raw_quiet, bool) else bool(raw_quiet)
-    must_attempt_opt = qt_cfg.get("must_attempt") is True
-    scope_key = f"turn_quiet:{goal_id}:{agent_id}"
-    contract_for_digest = plan.get("work_contract") or (
-        plan.get("turn_envelope") if isinstance(plan.get("turn_envelope"), Mapping) else {}
-    )
-    state_digest = (
-        str(qt_cfg["current_state_digest"])
-        if isinstance(qt_cfg.get("current_state_digest"), str)
-        else _sha256_text(
-            json.dumps(
-                {
-                    "goal_id": goal_id,
-                    "agent_id": agent_id,
-                    "route": plan.get("route"),
-                    "work_contract": contract_for_digest,
-                },
-                ensure_ascii=False,
-                sort_keys=True,
-            )
-        )
-    )
-    return _QuietTurnTarget(
-        scope_key=scope_key,
-        file_path=goal_state_root / "quiet_turn" / f"{_sha256_text(scope_key)}.json",
-        sqlite_path=goal_state_root / "turn_prefetch_state.sqlite",
-        config=qt_cfg,
-        quiet_noop_allowed=quiet_cap,
-        must_attempt=must_attempt_opt,
-        state_changed=qt_cfg.get("state_changed"),
-        state_digest=state_digest,
-        work_contract=work_contract_slice,
-        turn_envelope=turn_envelope_slice,
-    )
-
-
-def _quiet_turn_skip_paths(journal_path: Path, turn_key: str) -> tuple[Path, Path, Path]:
-    goal_state_root = journal_path.parent.parent
-    skip_file = goal_state_root / "quiet_turn" / "skips" / f"{_sha256_text(turn_key)}.json"
-    sqlite_path = goal_state_root / "turn_prefetch_state.sqlite"
-    return goal_state_root, skip_file, sqlite_path
-
-
-def quiet_turn_skip_requested(
-    quiet_turn: Any,
-    decision_capture_payload: Mapping[str, Any] | None,
-) -> bool:
-    if not _is_turn_option_enabled(
-        quiet_turn, decision_capture_payload, "quiet_turn", allow_bool_true=True,
-    ):
-        return False
-    effective_quiet = (
-        quiet_turn
-        if quiet_turn
-        else decision_capture_payload.get("quiet_turn")
-        if isinstance(decision_capture_payload, Mapping)
-        else False
-    )
-    return isinstance(effective_quiet, Mapping) and effective_quiet.get("skip_host_when_unchanged") is True
-
-
-def has_quiet_turn_skip_store(journal_path: Path, turn_key: str) -> bool:
-    """Cheap non-creating probe for File or SQLite Quiet-Turn skip persistence."""
-    _goal_state_root, skip_file, sqlite_path = _quiet_turn_skip_paths(journal_path, turn_key)
-    return skip_file.exists() or sqlite_path.exists()
-
-
-def _validate_skip_receipt_mapping(
-    raw: Any,
-    *,
-    goal_id: str,
-    agent_id: str,
-    turn_key: str,
-    scope_key: str,
-) -> dict[str, Any]:
-    if not isinstance(raw, Mapping):
-        raise ValueError("Quiet-Turn skip receipt must be a JSON object")
-    receipt = dict(raw)
-    if receipt.get("schema_version") != QUIET_TURN_SKIP_SCHEMA_VERSION:
-        raise ValueError("Quiet-Turn skip receipt schema_version mismatch")
-    if receipt.get("turn_key") != turn_key or receipt.get("scope_key") != scope_key:
-        raise ValueError("Quiet-Turn skip receipt identity mismatch")
-    if "goal_id" in receipt and receipt.get("goal_id") != goal_id:
-        raise ValueError("Quiet-Turn skip receipt goal_id mismatch")
-    if "agent_id" in receipt and receipt.get("agent_id") != agent_id:
-        raise ValueError("Quiet-Turn skip receipt agent_id mismatch")
-    quiet_meta = receipt.get("quiet_turn")
-    if not isinstance(quiet_meta, Mapping) or quiet_meta.get("skipped") is not True:
-        raise ValueError("Quiet-Turn skip receipt must have skipped=true")
-    return receipt
-
-
-def _read_file_skip_receipt(
-    skip_file: Path,
-    *,
-    goal_id: str,
-    agent_id: str,
-    turn_key: str,
-    scope_key: str,
-) -> dict[str, Any] | None:
-    if not skip_file.exists():
-        return None
-    if not skip_file.is_file():
-        raise ValueError(f"Quiet-Turn skip receipt path is not a file: {skip_file}")
-    try:
-        raw = json.loads(skip_file.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as exc:
-        raise ValueError("Corrupt File Quiet-Turn skip receipt") from exc
-    return _validate_skip_receipt_mapping(
-        raw,
-        goal_id=goal_id,
-        agent_id=agent_id,
-        turn_key=turn_key,
-        scope_key=scope_key,
-    )
-
-
-def _read_sqlite_skip_receipt(
-    sqlite_path: Path,
-    *,
-    goal_id: str,
-    agent_id: str,
-    turn_key: str,
-    scope_key: str,
-) -> dict[str, Any] | None:
-    if not sqlite_path.exists():
-        return None
-    try:
-        with closing(sqlite3.connect(sqlite_path, timeout=5.0)) as connection:
-            has_table = connection.execute(
-                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='quiet_turn_skips'"
-            ).fetchone()
-            if has_table is None:
-                return None
-            row = connection.execute(
-                """
-                SELECT scope_key, state_digest, receipt_json, recorded_at
-                FROM quiet_turn_skips
-                WHERE turn_key = ?
-                """,
-                (turn_key,),
-            ).fetchone()
-    except sqlite3.Error as exc:
-        raise ValueError("Corrupt SQLite Quiet-Turn skip store") from exc
-    if row is None:
-        return None
-    row_scope_key, row_state_digest, row_json, row_recorded_at = row
-    if row_scope_key != scope_key:
-        raise ValueError("SQLite Quiet-Turn skip receipt scope_key mismatch")
-    try:
-        raw = json.loads(row_json)
-    except (TypeError, ValueError) as exc:
-        raise ValueError("Corrupt SQLite Quiet-Turn skip receipt") from exc
-    receipt = _validate_skip_receipt_mapping(
-        raw,
-        goal_id=goal_id,
-        agent_id=agent_id,
-        turn_key=turn_key,
-        scope_key=scope_key,
-    )
-    if (row_state_digest or None) != (receipt.get("state_digest") or None) or (
-        row_recorded_at != receipt.get("recorded_at")
-    ):
-        raise ValueError("SQLite Quiet-Turn skip receipt metadata mismatch")
-    return receipt
-
-
-def _write_sqlite_skip_receipt_once(
-    sqlite_path: Path,
-    receipt: Mapping[str, Any],
-) -> None:
-    sqlite_path.parent.mkdir(parents=True, exist_ok=True)
-    encoded = json.dumps(dict(receipt), ensure_ascii=False, sort_keys=True)
-    with closing(sqlite3.connect(sqlite_path, timeout=5.0, isolation_level=None)) as connection:
-        _init_sqlite_db(connection)
-        connection.execute("BEGIN IMMEDIATE")
-        try:
-            existing = connection.execute(
-                "SELECT scope_key FROM quiet_turn_skips WHERE turn_key = ?",
-                (str(receipt["turn_key"]),),
-            ).fetchone()
-            if existing is not None:
-                raise ValueError("Quiet-Turn skip receipt already exists in SQLite")
-            connection.execute(
-                """
-                INSERT INTO quiet_turn_skips (turn_key, scope_key, state_digest, receipt_json, recorded_at)
-                VALUES (?, ?, ?, ?, ?)
-                """,
-                (
-                    str(receipt["turn_key"]),
-                    str(receipt["scope_key"]),
-                    str(receipt.get("state_digest") or "") or None,
-                    encoded,
-                    str(receipt["recorded_at"]),
-                ),
-            )
-            connection.execute("COMMIT")
-        except BaseException:
-            if connection.in_transaction:
-                connection.execute("ROLLBACK")
-            raise
-
-
-def _load_or_heal_quiet_turn_skip_receipt(
-    *,
-    skip_file: Path,
-    sqlite_path: Path,
-    goal_id: str,
-    agent_id: str,
-    turn_key: str,
-    scope_key: str,
-) -> dict[str, Any] | None:
-    if not skip_file.exists():
-        peek_sqlite = _read_sqlite_skip_receipt(
-            sqlite_path,
-            goal_id=goal_id,
-            agent_id=agent_id,
-            turn_key=turn_key,
-            scope_key=scope_key,
-        )
-        if peek_sqlite is None:
-            return None
-    with exclusive_file_lock(skip_file):
-        file_receipt = _read_file_skip_receipt(
-            skip_file,
-            goal_id=goal_id,
-            agent_id=agent_id,
-            turn_key=turn_key,
-            scope_key=scope_key,
-        )
-        sqlite_receipt = _read_sqlite_skip_receipt(
-            sqlite_path,
-            goal_id=goal_id,
-            agent_id=agent_id,
-            turn_key=turn_key,
-            scope_key=scope_key,
-        )
-        if file_receipt is None and sqlite_receipt is None:
-            return None
-        if file_receipt is not None and sqlite_receipt is not None:
-            if file_receipt != sqlite_receipt:
-                raise ValueError("Conflicting File and SQLite Quiet-Turn skip receipts")
-            return file_receipt
-        if file_receipt is not None:
-            _write_sqlite_skip_receipt_once(sqlite_path, file_receipt)
-            return file_receipt
-        assert sqlite_receipt is not None
-        _atomic_write_json(skip_file, sqlite_receipt)
-        return sqlite_receipt
-
-
-def recover_quiet_turn_skip_receipt(
-    *,
-    plan: Mapping[str, Any],
-    journal_path: Path,
-    goal_id: str,
-    turn_key: str,
-    settlement_lineage: Mapping[str, Any] | None,
-    host_projection: Mapping[str, Any],
-    empty_effects: Mapping[str, bool],
-    payload_builder: Callable[..., dict[str, Any]],
-) -> dict[str, Any] | None:
-    """Replay an already-committed Quiet-Turn skip terminally without rewriting receipts or invoking Host."""
-    _goal_state_root, skip_file, sqlite_path = _quiet_turn_skip_paths(journal_path, turn_key)
-    if not skip_file.exists() and not sqlite_path.exists():
-        return None
-    agent_id = _effective_agent_id(plan, settlement_lineage)
-    scope_key = f"turn_quiet:{goal_id}:{agent_id}"
-    receipt = _load_or_heal_quiet_turn_skip_receipt(
-        skip_file=skip_file,
-        sqlite_path=sqlite_path,
-        goal_id=goal_id,
-        agent_id=agent_id,
-        turn_key=turn_key,
-        scope_key=scope_key,
-    )
-    if receipt is None:
-        return None
-    replayed_quiet = dict(receipt["quiet_turn"])
-    replayed_quiet["replayed"] = True
-    return {
-        **payload_builder(
-            plan,
-            {"status": "stopped", "host": host_projection, "reason": "quiet_turn_unchanged"},
-            execute=True,
-            replayed=True,
-            effects=empty_effects,
-        ),
-        "status": "skipped",
-        "quiet_turn": replayed_quiet,
-    }
-
-
-def assert_no_conflicting_quiet_turn_skip(
-    *,
-    journal_path: Path,
-    goal_id: str,
-    agent_id: str,
-    turn_key: str,
-) -> None:
-    """Fail closed if a Turn journal coexists with a committed Quiet-Turn skip receipt."""
-    _goal_state_root, skip_file, sqlite_path = _quiet_turn_skip_paths(journal_path, turn_key)
-    if not skip_file.exists() and not sqlite_path.exists():
-        return
-    scope_key = f"turn_quiet:{goal_id}:{agent_id}"
-    if skip_file.exists():
-        _read_file_skip_receipt(
-            skip_file,
-            goal_id=goal_id,
-            agent_id=agent_id,
-            turn_key=turn_key,
-            scope_key=scope_key,
-        )
-        raise ValueError("Conflicting Turn journal and File Quiet-Turn skip receipt for turn_key")
-    sqlite_receipt = _read_sqlite_skip_receipt(
-        sqlite_path,
-        goal_id=goal_id,
-        agent_id=agent_id,
-        turn_key=turn_key,
-        scope_key=scope_key,
-    )
-    if sqlite_receipt is not None:
-        raise ValueError("Conflicting Turn journal and SQLite Quiet-Turn skip receipt for turn_key")
-
-
-def _record_quiet_turn_skip_receipt(
-    *,
-    goal_state_root: Path,
-    sqlite_path: Path,
-    goal_id: str,
-    agent_id: str,
-    turn_key: str,
-    scope_key: str,
-    quiet_meta: Mapping[str, Any],
-) -> tuple[dict[str, Any], bool]:
-    skip_file = goal_state_root / "quiet_turn" / "skips" / f"{_sha256_text(turn_key)}.json"
-    incoming_digest = str(quiet_meta.get("state_digest") or "") or None
-    with exclusive_file_lock(skip_file):
-        file_receipt = _read_file_skip_receipt(
-            skip_file,
-            goal_id=goal_id,
-            agent_id=agent_id,
-            turn_key=turn_key,
-            scope_key=scope_key,
-        )
-        sqlite_receipt = _read_sqlite_skip_receipt(
-            sqlite_path,
-            goal_id=goal_id,
-            agent_id=agent_id,
-            turn_key=turn_key,
-            scope_key=scope_key,
-        )
-        if file_receipt is not None or sqlite_receipt is not None:
-            if file_receipt is not None and sqlite_receipt is not None:
-                if file_receipt != sqlite_receipt:
-                    raise ValueError("Conflicting File and SQLite Quiet-Turn skip receipts")
-                existing = file_receipt
-            elif file_receipt is not None:
-                existing = file_receipt
-            else:
-                assert sqlite_receipt is not None
-                existing = sqlite_receipt
-            if (existing.get("state_digest") or None) != incoming_digest:
-                raise ValueError("Conflicting Quiet-Turn skip state_digest for committed turn_key")
-            if file_receipt is None:
-                _atomic_write_json(skip_file, existing)
-            elif sqlite_receipt is None:
-                _write_sqlite_skip_receipt_once(sqlite_path, existing)
-            return existing, True
-
-        skip_payload = {
-            "schema_version": QUIET_TURN_SKIP_SCHEMA_VERSION,
-            "goal_id": goal_id,
-            "agent_id": agent_id,
-            "turn_key": turn_key,
-            "scope_key": scope_key,
-            "state_digest": incoming_digest,
-            "quiet_turn": dict(quiet_meta),
-            "recorded_at": _now_iso(),
-        }
-        _atomic_write_json(skip_file, skip_payload)
-        _write_sqlite_skip_receipt_once(sqlite_path, skip_payload)
-        return skip_payload, False
-
-
 def prepare_turn_epoch_context(
     *,
     plan: Mapping[str, Any],
@@ -1719,131 +1002,6 @@ def attach_turn_replay_epoch_metadata(
     return payload
 
 
-def _is_turn_option_enabled(
-    explicit: Any,
-    decision_capture_payload: Mapping[str, Any] | None,
-    key: str,
-    *,
-    allow_bool_true: bool = False,
-) -> bool:
-    if (allow_bool_true and explicit is True) or (
-        isinstance(explicit, Mapping) and explicit.get("enabled") is True
-    ):
-        return True
-    if not isinstance(decision_capture_payload, Mapping):
-        return False
-    captured = decision_capture_payload.get(key)
-    return (allow_bool_true and captured is True) or (
-        isinstance(captured, Mapping) and captured.get("enabled") is True
-    )
-
-
-def _effective_agent_id(
-    plan: Mapping[str, Any], settlement_lineage: Mapping[str, Any] | None,
-) -> str:
-    if settlement_lineage is not None:
-        return str(settlement_lineage["agent_id"])
-    container = (
-        (plan.get("work_contract") if isinstance(plan.get("work_contract"), Mapping) else {}).get(
-            "agent_identity", {}
-        )
-        if plan.get("schema_version") == "loopx_turn_plan_v1"
-        else (plan.get("turn_envelope") if isinstance(plan.get("turn_envelope"), Mapping) else {})
-    )
-    return str(container.get("agent_id") or "") if isinstance(container, Mapping) else ""
-
-
-def maybe_skip_quiet_turn_before_admission(
-    *,
-    plan: Mapping[str, Any],
-    journal_path: Path,
-    goal_id: str,
-    turn_key: str,
-    settlement_lineage: Mapping[str, Any] | None,
-    host_projection: Mapping[str, Any],
-    empty_effects: Mapping[str, bool],
-    options: Mapping[str, Any],
-    payload_builder: Callable[..., dict[str, Any]],
-) -> dict[str, Any] | None:
-    """Evaluate Quiet-Turn BEFORE quota admission/capture publish and record durable skip receipt."""
-    replayed_payload = recover_quiet_turn_skip_receipt(
-        plan=plan,
-        journal_path=journal_path,
-        goal_id=goal_id,
-        turn_key=turn_key,
-        settlement_lineage=settlement_lineage,
-        host_projection=host_projection,
-        empty_effects=empty_effects,
-        payload_builder=payload_builder,
-    )
-    if replayed_payload is not None:
-        return replayed_payload
-
-    quiet_turn = options.get("quiet_turn", False)
-    decision_capture_payload = options.get("decision_capture_payload")
-    if not _is_turn_option_enabled(
-        quiet_turn, decision_capture_payload, "quiet_turn", allow_bool_true=True,
-    ):
-        return None
-    effective_quiet = (
-        quiet_turn
-        if quiet_turn
-        else decision_capture_payload.get("quiet_turn")
-        if isinstance(decision_capture_payload, Mapping)
-        else False
-    )
-    skip_host_cfg = effective_quiet if isinstance(effective_quiet, Mapping) else {}
-    if not skip_host_cfg.get("skip_host_when_unchanged"):
-        return None
-    goal_state_root = journal_path.parent.parent
-    agent_id = _effective_agent_id(plan, settlement_lineage)
-    target = _quiet_turn_target_params(
-        plan=plan,
-        goal_id=goal_id,
-        agent_id=agent_id,
-        goal_state_root=goal_state_root,
-        effective_quiet=effective_quiet,
-    )
-    quiet_meta = resolve_quiet_turn_metadata(
-        scope_key=target.scope_key,
-        file_path=target.file_path,
-        sqlite_path=target.sqlite_path,
-        enabled=True,
-        quiet_noop_allowed=target.quiet_noop_allowed,
-        must_attempt=target.must_attempt,
-        state_changed=target.state_changed,
-        current_state_digest=target.state_digest,
-        record_if_changed=False,
-        work_contract=target.work_contract,
-        turn_envelope=target.turn_envelope,
-    )
-    if not quiet_meta.get("skipped"):
-        return None
-    stored_receipt, replayed_existing = _record_quiet_turn_skip_receipt(
-        goal_state_root=goal_state_root,
-        sqlite_path=target.sqlite_path,
-        goal_id=goal_id,
-        agent_id=agent_id,
-        turn_key=turn_key,
-        scope_key=target.scope_key,
-        quiet_meta=quiet_meta,
-    )
-    returned_quiet = dict(stored_receipt["quiet_turn"])
-    if replayed_existing:
-        returned_quiet["replayed"] = True
-    return {
-        **payload_builder(
-            plan,
-            {"status": "stopped", "host": host_projection, "reason": "quiet_turn_unchanged"},
-            execute=True,
-            replayed=replayed_existing,
-            effects=empty_effects,
-        ),
-        "status": "skipped",
-        "quiet_turn": returned_quiet,
-    }
-
-
 def prepare_turn_execution_epoch_context(
     *,
     plan: Mapping[str, Any],
@@ -1897,57 +1055,6 @@ def prepare_turn_execution_epoch_context(
     return {"epoch_prefetch": prefetch_receipt, "quiet_turn": quiet_meta}, updated_request
 
 
-def commit_turn_quiet_state_after_success(
-    *,
-    settled: Mapping[str, Any],
-    epoch_metadata: Mapping[str, Any] | None,
-    plan: Mapping[str, Any],
-    journal_path: Path,
-    goal_id: str,
-    settlement_lineage: Mapping[str, Any] | None,
-    options: Mapping[str, Any],
-) -> None:
-    """Commit Quiet-Turn state_digest ONLY after the Turn has settled cleanly."""
-    if not epoch_metadata:
-        return
-    if settled.get("ok") is not True or settled.get("status") not in {
-        "committed",
-        "stopped",
-        "scheduler_action_required",
-    }:
-        return
-    quiet_meta = epoch_metadata.get("quiet_turn")
-    if not isinstance(quiet_meta, Mapping) or quiet_meta.get("enabled") is not True:
-        return
-    if quiet_meta.get("skipped") is True:
-        return
-    quiet_turn = options.get("quiet_turn", False)
-    decision_capture_payload = options.get("decision_capture_payload")
-    effective_quiet = (
-        quiet_turn
-        if quiet_turn
-        else decision_capture_payload.get("quiet_turn")
-        if isinstance(decision_capture_payload, Mapping)
-        else False
-    )
-    agent_id = _effective_agent_id(plan, settlement_lineage)
-    goal_state_root = journal_path.parent.parent
-    target = _quiet_turn_target_params(
-        plan=plan,
-        goal_id=goal_id,
-        agent_id=agent_id,
-        goal_state_root=goal_state_root,
-        effective_quiet=effective_quiet,
-    )
-    commit_quiet_turn_state(
-        scope_key=target.scope_key,
-        file_path=target.file_path,
-        sqlite_path=target.sqlite_path,
-        state_digest=target.state_digest,
-        metadata=quiet_meta,
-    )
-
-
 def attach_epoch_metadata_to_journal(
     journal: dict[str, Any],
     epoch_metadata: Mapping[str, Any] | None,
@@ -1961,6 +1068,30 @@ def attach_epoch_metadata_to_journal(
         journal["epoch_prefetch"] = dict(prefetch_receipt)
     if isinstance(quiet_meta, Mapping):
         journal["quiet_turn"] = dict(quiet_meta)
+
+
+def reset_failed_turn_journal_with_epoch_metadata(
+    journal: dict[str, Any],
+    *,
+    validation_reinvokes_host: bool,
+    completed_prefix: list[str],
+    epoch_metadata: Mapping[str, Any],
+) -> None:
+    """Reset failed phase fields in-place when retrying an existing Turn journal."""
+    receipt = journal.get("receipt") if isinstance(journal.get("receipt"), dict) else {}
+    if receipt.get("failed_phase") == "validation":
+        if validation_reinvokes_host:
+            journal.pop("host_result", None)
+        journal.pop("result_kind", None)
+        journal["completed_phases"] = (
+            list(completed_prefix) if isinstance(journal.get("host_result"), dict) else []
+        )
+        journal.pop("task_validation", None)
+        journal.pop("validation_stage", None)
+    for key in ("reason", "receipt", "host_recovery", "host_failure"):
+        journal.pop(key, None)
+    journal["status"] = "in_progress"
+    attach_epoch_metadata_to_journal(journal, epoch_metadata)
 
 
 def resolve_codex_context_epoch_prefetch_hook(
@@ -2061,44 +1192,3 @@ def resolve_codex_context_epoch_prefetch_hook(
             "epochPrefetch": epoch_meta,
         }
     }
-
-
-def resolve_codex_context_quiet_turn_hook(
-    *,
-    hook_name: Any,
-    state: Mapping[str, Any],
-    event: Mapping[str, Any],
-    recovery: Mapping[str, Any] | None,
-    root_dir: Path,
-) -> dict[str, Any] | None:
-    """Resolve opt-in Quiet-Turn zero-tax skip metadata for codex_context_hook."""
-    quiet_cfg = event.get("quiet_turn")
-    if not (quiet_cfg is True or (isinstance(quiet_cfg, Mapping) and quiet_cfg.get("enabled") is True)):
-        return None
-    qt_cfg = quiet_cfg if isinstance(quiet_cfg, Mapping) else {}
-    goal_label = str(state.get("goal_id") or event.get("goal_id") or "default")
-    agent_label = str(state.get("agent_id") or event.get("agent_id") or "default")
-    work_contract, turn_envelope, must_attempt, quiet_cap = _hook_quiet_contract_inputs(
-        event=event,
-        state=state,
-        qt_cfg=qt_cfg,
-    )
-    quiet_meta = resolve_quiet_turn_metadata(
-        scope_key=f"codex_context:{goal_label}:{agent_label}",
-        file_path=root_dir / "quiet_turn_state.json",
-        sqlite_path=root_dir / "epoch_prefetch.sqlite",
-        enabled=True,
-        quiet_noop_allowed=quiet_cap,
-        must_attempt=must_attempt,
-        state_changed=qt_cfg.get("state_changed"),
-        current_state_digest=(
-            str(qt_cfg["current_state_digest"])
-            if isinstance(qt_cfg.get("current_state_digest"), str)
-            else str((recovery or {}).get("sha256") or "") or None
-        ),
-        work_contract=work_contract,
-        turn_envelope=turn_envelope,
-    )
-    if quiet_meta.get("skipped"):
-        return {"hookSpecificOutput": {"hookEventName": hook_name, "quietTurn": quiet_meta}}
-    return None
