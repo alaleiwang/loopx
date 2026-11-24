@@ -918,6 +918,10 @@ export function evaluateEpochPrefetchPromptGate(rawRequest: JsonObject): JsonObj
       : normalizeStageThenSwapConfig(rawRequest.epoch_prefetch);
   const hasInline = requireBoolean(rawRequest.has_inline_exploratory, "has_inline_exploratory");
   const replaceInline = requireBoolean(rawRequest.replace_exploratory_context, "replace_exploratory_context");
+  const hostInputMeasurable =
+    rawRequest.host_input_measurable === undefined
+      ? true
+      : requireBoolean(rawRequest.host_input_measurable, "host_input_measurable");
   const beforeBytes = optionalInt(rawRequest.rendered_prompt_baseline_bytes, "rendered_prompt_baseline_bytes", 0, 100_000_000);
   const afterBytes = optionalInt(rawRequest.rendered_prompt_delivered_bytes, "rendered_prompt_delivered_bytes", 0, 100_000_000);
   const beforeTokens = optionalInt(rawRequest.rendered_prompt_baseline_tokens, "rendered_prompt_baseline_tokens", 0, 100_000_000);
@@ -955,6 +959,26 @@ export function evaluateEpochPrefetchPromptGate(rawRequest: JsonObject): JsonObj
     tokenizer: params.tokenGate.tokenizer,
     error_observation: params.error_observation,
   });
+
+  if (!hostInputMeasurable) {
+    const unmeasurableGate = evaluateNetTokenSavingsGate({
+      min_net_savings_tokens: config.min_net_savings_tokens,
+      cold_prefill_amortization_tokens: config.cold_prefill_amortization_tokens,
+      tokenizer_encoding: config.tokenizer_encoding,
+      baseline_tokens: hasInline ? beforeTokens : externalBaselineTokens,
+      delivered_tokens: null,
+      rebased_prompt_tokens: afterTokens,
+      tokenizer: rawRequest.tokenizer,
+      require_token_gate: true,
+    });
+    return abortKeepRaw({
+      fallback_reason: "host_input_unmeasurable",
+      net_savings_bytes: 0,
+      tokenGate: unmeasurableGate,
+      error_observation:
+        "Prefetch aborted atomically to KeepRaw (host_input_unmeasurable: actual host input cannot be measured before launch).",
+    });
+  }
 
   if (hasInline && !replaceInline) {
     const emptyGate = evaluateNetTokenSavingsGate({

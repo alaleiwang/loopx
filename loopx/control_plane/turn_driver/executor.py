@@ -49,10 +49,13 @@ from .driver import (
 )
 from .decision_capture import stage_turn_decision_capture
 from .epoch_prefetch import (
+    HostInputRenderer,
+    UNSET_HOST_INPUT_RENDERER,
     attach_epoch_metadata_to_journal,
     attach_turn_replay_epoch_metadata,
     prepare_turn_execution_epoch_context,
     reset_failed_turn_journal_with_epoch_metadata,
+    strip_internal_epoch_prefetch_audit_fields,
 )
 from .quiet_turn_store import (
     assert_no_conflicting_quiet_turn_skip,
@@ -891,6 +894,17 @@ def _host_failure(
     }
 
 
+def serialize_generic_cli_host_input(request: Mapping[str, Any]) -> str:
+    """Serialize the exact JSON payload delivered on stdin to a generic-cli host."""
+    host_input: Mapping[str, Any] = captured_turn_host_input(request) if "work_contract" in request else request
+    if isinstance(host_input.get("epoch_prefetch"), Mapping):
+        host_input = {
+            **dict(host_input),
+            "epoch_prefetch": strip_internal_epoch_prefetch_audit_fields(host_input["epoch_prefetch"]),
+        }
+    return json.dumps(host_input, ensure_ascii=False, separators=(",", ":"))
+
+
 def _run_host(
     request: Mapping[str, Any],
     *,
@@ -902,9 +916,6 @@ def _run_host(
     # Dispatch has checked the source and its internal effect adapter before
     # journal/cadence admission. External stdin gets the same single complete
     # input as native model prompts, not another executable authority carrier.
-    from ..quota.turn_envelope import captured_turn_host_input
-
-    host_input = captured_turn_host_input(request) if "work_contract" in request else request
     stdout: list[str] = []
     stderr_chars = 0
 
@@ -916,7 +927,7 @@ def _run_host(
         observed = run_host_process(
             argv,
             project=project,
-            input_text=json.dumps(host_input, ensure_ascii=False, separators=(",", ":")),
+            input_text=serialize_generic_cli_host_input(request),
             timeout_seconds=timeout_seconds,
             stdout_limit_bytes=HOST_RESULT_MAX_BYTES,
             on_stdout=stdout.append,
@@ -1637,6 +1648,7 @@ def run_loopx_turn_once(
     host_launch_guard: Callable[[], AbstractContextManager[None]] | None = None,
     epoch_prefetch: Mapping[str, Any] | None = None,
     quiet_turn: bool | Mapping[str, Any] = False,
+    host_input_renderer: HostInputRenderer | None | object = UNSET_HOST_INPUT_RENDERER,
 ) -> dict[str, Any]:
     argv, host_projection = _prepare_host_invocation(
         plan, host_argv=host_argv, host_runner=host_runner,
@@ -1646,10 +1658,13 @@ def run_loopx_turn_once(
         plan.get("transaction") if isinstance(plan.get("transaction"), dict) else {}
     )
     settlement_lineage = _ensure_turn_settlement_plan(plan, transaction_plan)
+    planned_host = plan.get("host") if isinstance(plan.get("host"), Mapping) else {}
     quiet_options = {
         "epoch_prefetch": epoch_prefetch,
         "quiet_turn": quiet_turn,
         "decision_capture_payload": decision_capture_payload,
+        "host": "generic-cli" if argv is not None else str(planned_host.get("kind") or ""),
+        "host_input_renderer": host_input_renderer,
     }
     request, turn_key = resolve_turn_request_or_quiet_wait(
         plan=plan, transaction_plan=transaction_plan, execute=execute,

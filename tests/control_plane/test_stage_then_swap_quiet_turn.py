@@ -2442,3 +2442,478 @@ def test_cli_quiet_turn_wait_route_persists_skip_replays_and_preserves_default_o
     assert out_work["quiet_turn"]["skipped"] is False
     assert out_work["quiet_turn"]["quiet_noop_allowed"] is False
     assert seen_log.is_file() and len(json.loads(seen_log.read_text(encoding="utf-8"))) == 1
+
+
+def _write_raw_stdin_generic_host_and_validator(tmp_path: Path, seen_log: Path) -> tuple[Path, Path]:
+    runner = tmp_path / "raw_stdin_generic_host_runner.py"
+    runner.write_text(
+        "import json, pathlib, sys\n"
+        "raw_stdin = sys.stdin.read()\n"
+        "request = json.loads(raw_stdin)\n"
+        f"log_path = pathlib.Path({str(seen_log)!r})\n"
+        "existing = json.loads(log_path.read_text()) if log_path.exists() else []\n"
+        "existing.append({\n"
+        "  'turn_key': request['turn_key'],\n"
+        "  'raw_stdin': raw_stdin,\n"
+        "  'stdin_utf8_bytes': len(raw_stdin.encode('utf-8')),\n"
+        "  'epoch_prefetch': request.get('epoch_prefetch'),\n"
+        "  'exploratory_context': request.get('exploratory_context'),\n"
+        "})\n"
+        "log_path.write_text(json.dumps(existing))\n"
+        "result = {\n"
+        "  'schema_version': 'loopx_turn_result_v0',\n"
+        "  'turn_key': request['turn_key'],\n"
+        "  'result_kind': 'validated_progress',\n"
+        "  'completed_phases': ['host_execute', 'typed_result'],\n"
+        "  'classification': 'fixture_stage_swap',\n"
+        "  'recommended_action': 'continue verified step',\n"
+        "  'next_action': 'continue verified step',\n"
+        "  'delivery_batch_scale': 'single_surface',\n"
+        "  'delivery_outcome': 'outcome_progress',\n"
+        "  'vision_unchanged_reason': 'Fixture objective remains active.',\n"
+        "  'summary': 'Fixture host completed bounded work.',\n"
+        "  'work_evidence': ['artifact:fixture-prefetch'],\n"
+        "  'validation_evidence': ['check:fixture-validator'],\n"
+        "}\n"
+        "json.dump(result, sys.stdout)\n",
+        encoding="utf-8",
+    )
+    validator = tmp_path / "validator.py"
+    validator.write_text("import sys; sys.stdin.read()\n", encoding="utf-8")
+    return runner, validator
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_generic_cli_stdin_gate_rejects_codex_passing_counterexample_and_commits_positive_savings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
+) -> None:
+    """PR #9213 review 6042617569: gate EpochReset on actual generic-cli stdin JSON, not Codex prompt tokens."""
+    from loopx.control_plane.turn_driver.epoch_prefetch import (
+        apply_turn_epoch_prefetch_to_request,
+        count_verifiable_tokens,
+    )
+    from loopx.control_plane.turn_driver.executor import (
+        build_loopx_turn_host_request,
+        serialize_generic_cli_host_input,
+    )
+
+    if provider == "sqlite":
+        isolate_sqlite_runtime(tmp_path, monkeypatch)
+    facts = [f"prior failure trace {i}: exit=1 module=solver check=parity" for i in range(8)]
+    obligations = [f"preserve acceptance gate {i}: check regression parity and readback" for i in range(8)]
+    cap_obj = {
+        "ok": True,
+        "summary": {"next_probe": "verify solver parity", "status": "ok"},
+        "history": [
+            {"step": i, "detail": "verbose exploratory observation record payload " * 4}
+            for i in range(154)
+        ],
+    }
+    cap_raw = json.dumps(cap_obj, separators=(",", ":"))
+    cap_file = tmp_path / "counterexample_capture.json"
+    cap_file.write_text(cap_raw, encoding="utf-8")
+    cap_sha = hashlib.sha256(cap_raw.encode("utf-8")).hexdigest()
+    cap_tokens_pair = count_verifiable_tokens(cap_raw, encoding_name="o200k_base")
+    assert cap_tokens_pair is not None
+    cap_tokens, _ = cap_tokens_pair
+
+    def _run_in_isolated_fixture(
+        lane_name: str, epoch_cfg: dict | None = None,
+    ) -> tuple[dict, dict, Path, Path, Path]:
+        lane_dir = tmp_path / lane_name
+        lane_dir.mkdir(parents=True)
+        project, runtime, registry = _write_live_fixture(lane_dir, provider=provider)
+        seen_log = lane_dir / "raw_stdin_seen.json"
+        runner, validator = _write_raw_stdin_generic_host_and_validator(lane_dir, seen_log)
+        route = ["--registry", str(registry), "--runtime-root", str(runtime)]
+        cmd = [
+            "turn",
+            "run-once",
+            "--goal-id",
+            "loopx-turn-fixture",
+            "--agent-id",
+            "codex-fixture",
+            "--turn-instance-id",
+            "generic-stdin-turn",
+            "--host",
+            "generic-cli",
+            "--project",
+            str(project),
+            "--host-adapter-request-schema",
+            "loopx_turn_host_request_v1",
+            "--host-adapter-command-json",
+            json.dumps([sys.executable, str(runner)]),
+            "--validation-command-json",
+            json.dumps([sys.executable, str(validator)]),
+            "--no-global-sync",
+            "--execute",
+        ]
+        if epoch_cfg is not None:
+            cmd.extend(["--epoch-prefetch-json", json.dumps(epoch_cfg)])
+        code, res = _invoke_cli(route, cmd)
+        assert code == 0, res
+        seen = json.loads(seen_log.read_text(encoding="utf-8"))
+        assert len(seen) == 1
+        return res, seen[0], project, runtime, registry
+
+    # 1. Baseline uncompacted generic-cli stdin payload (without --epoch-prefetch-json).
+    baseline_res, baseline_host_entry, _, _, _ = _run_in_isolated_fixture("lane_baseline")
+    assert baseline_res["status"] == "committed"
+    baseline_stdin = baseline_host_entry["raw_stdin"]
+    baseline_tok_pair = count_verifiable_tokens(baseline_stdin, encoding_name="o200k_base")
+    assert baseline_tok_pair is not None
+    baseline_stdin_tokens, _ = baseline_tok_pair
+
+    # 2. Reviewer's counterexample: min_net_savings_tokens=3241, cold_prefill_amortization_tokens=128.
+    # Codex prompt clears >= 3241 (~3425 tokens), while actual generic-cli stdin JSON falls short (< 3241)!
+    prefetch_argv = [
+        sys.executable,
+        "-m",
+        "loopx.cli",
+        "--format",
+        "json",
+        "quota",
+        "context-read",
+        "--capture-file",
+        str(cap_file),
+        "--capture-sha256",
+        cap_sha,
+        "--select",
+        "/summary",
+    ]
+    counterexample_cfg = {
+        "enabled": True,
+        "initiator": "turn_driver",
+        "context_epoch": "epoch-ce-3241",
+        "prefetch_command": prefetch_argv,
+        "timeout_ms": 10000,
+        "max_output_bytes": 8192,
+        "reclaimed_turns": 18,
+        "dropped_failures": len(facts),
+        "failure_facts": facts,
+        "open_obligations": obligations,
+        "source_ref": {"path": str(cap_file), "sha256": cap_sha},
+        "baseline_bytes": len(cap_raw.encode("utf-8")),
+        "min_net_savings_tokens": 3241,
+        "cold_prefill_amortization_tokens": 128,
+    }
+    ce_res, ce_host_entry, project, runtime, registry = _run_in_isolated_fixture(
+        "lane_counterexample", counterexample_cfg,
+    )
+    assert ce_res["status"] == "committed"
+    ce_ep = ce_res["epoch_prefetch"]
+    assert ce_ep["operator"] == "KeepRaw"
+    assert ce_ep["fallback_reason"] == "negative_net_savings"
+    assert ce_ep["preserves_raw_state"] is True
+    assert ce_ep["bytes_saved"] == 0
+    assert ce_ep["round_trips_saved"] == 0
+    assert ce_ep["cold_prefill_amortization_tokens"] == 128
+    assert ce_ep["min_net_savings_tokens"] == 3241
+    assert ce_ep["amortized_net_savings_tokens"] < 3241
+
+    assert ce_host_entry["epoch_prefetch"]["operator"] == "KeepRaw"
+    assert ce_host_entry["epoch_prefetch"]["fallback_reason"] == "negative_net_savings"
+    assert ce_host_entry["epoch_prefetch"].get("hydrated_text") is None
+    assert ce_host_entry["epoch_prefetch"]["preserved_failure_facts"] == facts
+    assert "hydrated_text" not in ce_host_entry["raw_stdin"]
+    assert "[Stage-then-Swap EpochReset Receipt" not in ce_host_entry["raw_stdin"]
+
+    # Confirm the exact same plan + capture + policy clears >= 3241 when gated for codex-cli!
+    route = ["--registry", str(registry), "--runtime-root", str(runtime)]
+    c_plan, plan_obj = _invoke_cli(
+        route,
+        [
+            "turn",
+            "plan",
+            "--goal-id",
+            "loopx-turn-fixture",
+            "--agent-id",
+            "codex-fixture",
+            "--turn-instance-id",
+            "generic-stdin-turn",
+            "--host",
+            "generic-cli",
+            "--execution-mode",
+            "isolated-headless",
+            "--scheduler-owner",
+            "outer_controller",
+            "--include-transaction-detail",
+        ],
+    )
+    assert c_plan == 0, plan_obj
+    req_obj = build_loopx_turn_host_request(plan_obj)
+    epoch_receipt_ce = resolve_or_execute_epoch_prefetch(
+        epoch_prefetch=counterexample_cfg,
+        scope_key="counterexample:compare",
+        context_epoch="epoch-ce-3241",
+        file_store_dir=tmp_path / "ce_cmp_f",
+        sqlite_path=tmp_path / "ce_cmp.sqlite",
+        reclaimed_turns=18,
+        dropped_failures=len(facts),
+        failure_facts=facts,
+        open_obligations=obligations,
+        source_ref={"path": str(cap_file), "sha256": cap_sha},
+        baseline_bytes=len(cap_raw.encode("utf-8")),
+        cwd=project,
+    )
+    assert epoch_receipt_ce is not None and epoch_receipt_ce["operator"] == "EpochReset"
+    codex_gate = apply_turn_epoch_prefetch_to_request(
+        req_obj,
+        epoch_receipt_ce,
+        epoch_prefetch=counterexample_cfg,
+        host="codex-cli",
+    )
+    assert codex_gate["epoch_prefetch"]["operator"] == "EpochReset"
+    assert codex_gate["epoch_prefetch"]["amortized_net_savings_tokens"] >= 3241
+
+    # 3. Positive generic-cli case clearing actual stdin JSON threshold commits EpochReset & matches stdin bytes/tokens.
+    positive_cfg = {
+        **counterexample_cfg,
+        "context_epoch": "epoch-ce-positive",
+        "min_net_savings_tokens": 2800,
+    }
+    pos_res, pos_host_entry, _, pos_runtime, _ = _run_in_isolated_fixture(
+        "lane_positive", positive_cfg,
+    )
+    assert pos_res["status"] == "committed"
+    pos_ep = pos_res["epoch_prefetch"]
+    assert pos_ep["operator"] == "EpochReset"
+    assert pos_ep["bytes_saved"] > 0
+    assert pos_ep["round_trips_saved"] == 1
+    assert pos_ep["cold_prefill_amortization_tokens"] == 128
+    assert pos_ep["amortized_net_savings_tokens"] >= 2800
+
+    pos_stdin = pos_host_entry["raw_stdin"]
+    pos_tok_pair = count_verifiable_tokens(pos_stdin, encoding_name="o200k_base")
+    assert pos_tok_pair is not None
+    pos_stdin_tokens, _ = pos_tok_pair
+    assert pos_host_entry["epoch_prefetch"]["operator"] == "EpochReset"
+    assert pos_host_entry["stdin_utf8_bytes"] == pos_ep["rendered_prompt_delivered_bytes"]
+    assert pos_stdin_tokens == pos_ep["rendered_prompt_delivered_tokens"]
+    assert baseline_host_entry["stdin_utf8_bytes"] == pos_ep["rendered_prompt_baseline_bytes"]
+    assert abs(baseline_stdin_tokens - pos_ep["rendered_prompt_baseline_tokens"]) < 64
+    pos_journal = json.loads(
+        turn_journal_path(
+            pos_runtime, goal_id="loopx-turn-fixture", turn_key=pos_res["resume_turn_key"],
+        ).read_text(encoding="utf-8")
+    )
+    pos_baseline_stdin = serialize_generic_cli_host_input(
+        build_loopx_turn_host_request(pos_journal["plan"])
+    )
+    pos_baseline_tok_pair = count_verifiable_tokens(pos_baseline_stdin, encoding_name="o200k_base")
+    assert pos_baseline_tok_pair is not None
+    pos_baseline_tokens, _ = pos_baseline_tok_pair
+    assert len(pos_baseline_stdin.encode("utf-8")) == pos_ep["rendered_prompt_baseline_bytes"]
+    assert pos_baseline_tokens == pos_ep["rendered_prompt_baseline_tokens"]
+    measured_amortized = cap_tokens - (pos_stdin_tokens - pos_baseline_tokens) - 128
+    assert measured_amortized == pos_ep["amortized_net_savings_tokens"]
+    assert measured_amortized >= 2800
+
+    # 4. Inline exploratory_context replacement for generic-cli stabilizes digit counts & matches exact serializer.
+    inline_req = dict(req_obj)
+    inline_req["exploratory_context"] = [
+        {"turn": i, "summary": f"verbose inline generic exploratory output row {i} " * 5}
+        for i in range(40)
+    ]
+    inline_receipt = {
+        **epoch_receipt_ce,
+        "source_ref": None,
+        "hydrated_text": "[Stage-then-Swap EpochReset Receipt | trust=tool]\ncontext_epoch: e-inline-gen\n--- prefetched_output ---\nOK",
+        "header_fields": {"failure_facts": ["check failed"], "open_obligations": ["preserve test"]},
+        "bytes_saved": 10_500,
+        "net_savings_bytes": 10_500,
+    }
+    inline_res = apply_turn_epoch_prefetch_to_request(
+        inline_req,
+        inline_receipt,
+        replace_exploratory_context=True,
+        epoch_prefetch={"enabled": True, "min_net_savings_tokens": 200, "cold_prefill_amortization_tokens": 128},
+        host="generic-cli",
+    )
+    inline_ep = inline_res["epoch_prefetch"]
+    assert inline_ep["operator"] == "EpochReset"
+    delivered_inline_stdin = serialize_generic_cli_host_input(inline_res)
+    assert len(delivered_inline_stdin.encode("utf-8")) == inline_ep["rendered_prompt_delivered_bytes"]
+    assert count_verifiable_tokens(delivered_inline_stdin)[0] == inline_ep["rendered_prompt_delivered_tokens"]
+
+
+def test_unmeasurable_and_unsupported_hosts_fail_closed_to_keep_raw(tmp_path: Path) -> None:
+    """PR #9213: non-Codex hosts never silently fall back to Codex prompt formatting."""
+    from loopx.control_plane.turn_driver.epoch_prefetch import (
+        apply_turn_epoch_prefetch_to_request,
+        count_verifiable_tokens,
+    )
+    from loopx.control_plane.turn_driver.executor import (
+        build_loopx_turn_host_request,
+        run_loopx_turn_once,
+    )
+    from loopx.control_plane.turn_driver.host_candidate import render_dsh_host_prompt
+
+    project, runtime, registry = _write_live_fixture(tmp_path, provider="file")
+    route = ["--registry", str(registry), "--runtime-root", str(runtime)]
+    c, plan = _invoke_cli(
+        route,
+        [
+            "turn",
+            "plan",
+            "--goal-id",
+            "loopx-turn-fixture",
+            "--agent-id",
+            "codex-fixture",
+            "--turn-instance-id",
+            "unmeasurable-host-1",
+            "--host",
+            "codex-cli",
+            "--execution-mode",
+            "isolated-headless",
+            "--include-transaction-detail",
+        ],
+    )
+    assert c == 0, plan
+    base_req = build_loopx_turn_host_request(plan)
+    base_req["exploratory_context"] = {"notes": "verbose exploration " * 200}
+
+    receipt = {
+        "schema_version": "loopx_epoch_prefetch_receipt_v0",
+        "operator": "EpochReset",
+        "status": "committed",
+        "trust_level": "tool",
+        "context_epoch": "epoch-unmeasurable",
+        "source_ref": None,
+        "header_fields": {"failure_facts": ["preserved fact"], "open_obligations": ["preserved obligation"]},
+        "hydrated_text": "[Stage-then-Swap EpochReset Receipt | trust=tool]\ncontext_epoch: epoch-unmeasurable\n--- prefetched_output ---\nOK",
+        "baseline_bytes": 4000,
+        "bytes_saved": 3500,
+        "net_savings_bytes": 3500,
+        "round_trips_saved": 1,
+        "replayed": False,
+    }
+
+    for host_name in ("codex-app-server", "claude-code", "unknown-custom-host", ""):
+        res = apply_turn_epoch_prefetch_to_request(
+            base_req,
+            receipt,
+            replace_exploratory_context=True,
+            host=host_name,
+        )
+        ep = res["epoch_prefetch"]
+        assert ep["operator"] == "KeepRaw", host_name
+        assert ep["fallback_reason"] == "host_input_unmeasurable", host_name
+        assert ep["preserves_raw_state"] is True
+        assert ep["bytes_saved"] == 0
+        assert ep["round_trips_saved"] == 0
+        assert res["exploratory_context"] == base_req["exploratory_context"]
+
+    explicit_none = apply_turn_epoch_prefetch_to_request(
+        base_req,
+        receipt,
+        replace_exploratory_context=True,
+        host="codex-cli",
+        host_input_renderer=None,
+    )
+    assert explicit_none["epoch_prefetch"]["operator"] == "KeepRaw"
+    assert explicit_none["epoch_prefetch"]["fallback_reason"] == "host_input_unmeasurable"
+
+    # DSH host with work_contract uses render_dsh_host_prompt and matches byte/token counts; legacy without work_contract fails closed.
+    dsh_req = dict(base_req)
+    dsh_req["exploratory_context"] = [
+        {"turn": i, "summary": f"verbose exploratory dsh context observation row {i} " * 5}
+        for i in range(40)
+    ]
+    dsh_res = apply_turn_epoch_prefetch_to_request(
+        dsh_req,
+        receipt,
+        replace_exploratory_context=True,
+        host="dsh",
+    )
+    assert dsh_res["epoch_prefetch"]["operator"] == "EpochReset"
+    dsh_prompt = render_dsh_host_prompt(dsh_res)
+    assert dsh_prompt is not None
+    assert len(dsh_prompt.encode("utf-8")) == dsh_res["epoch_prefetch"]["rendered_prompt_delivered_bytes"]
+    assert count_verifiable_tokens(dsh_prompt)[0] == dsh_res["epoch_prefetch"]["rendered_prompt_delivered_tokens"]
+
+    legacy_req = {k: v for k, v in base_req.items() if k != "work_contract"}
+    assert render_dsh_host_prompt(legacy_req) is None
+    legacy_dsh = apply_turn_epoch_prefetch_to_request(
+        legacy_req,
+        receipt,
+        replace_exploratory_context=True,
+        host="dsh",
+    )
+    assert legacy_dsh["epoch_prefetch"]["operator"] == "KeepRaw"
+    assert legacy_dsh["epoch_prefetch"]["fallback_reason"] == "host_input_unmeasurable"
+
+    # End-to-end Turn executor with codex-app-server (unmeasurable native host) fails closed to KeepRaw.
+    cap_file = tmp_path / "unmeasurable_cap.json"
+    cap_raw = json.dumps({"summary": "ok", "history": ["verbose row " * 5 for _ in range(120)]}, separators=(",", ":"))
+    cap_file.write_text(cap_raw, encoding="utf-8")
+    cap_sha = hashlib.sha256(cap_raw.encode("utf-8")).hexdigest()
+    page_file = tmp_path / "unmeasurable_page.json"
+    page_file.write_text(
+        json.dumps(
+            {
+                "ok": True,
+                "schema_version": "context_capture_selection_page_v1",
+                "sha256": cap_sha,
+                "offset": 0,
+                "next_offset": None,
+                "total_bytes": 16,
+                "eof": True,
+                "content": '{"summary":"ok"}',
+            }
+        ),
+        encoding="utf-8",
+    )
+    app_server_plan = {
+        **plan,
+        "host": {**plan["host"], "kind": "codex-app-server"},
+    }
+    seen_host_requests: list[dict] = []
+
+    def native_like_runner(req: dict) -> dict:
+        seen_host_requests.append(dict(req))
+        return {
+            "schema_version": "loopx_turn_result_v0",
+            "turn_key": req["turn_key"],
+            "result_kind": "validated_progress",
+            "completed_phases": ["host_execute", "typed_result"],
+            "classification": "fixture_unmeasurable",
+            "recommended_action": "continue",
+            "next_action": "continue",
+            "delivery_batch_scale": "single_surface",
+            "delivery_outcome": "outcome_progress",
+            "vision_unchanged_reason": "Unchanged.",
+            "summary": "Done.",
+            "work_evidence": ["artifact:ok"],
+            "validation_evidence": ["check:ok"],
+        }
+
+    run_res = run_loopx_turn_once(
+        app_server_plan,
+        host_runner=native_like_runner,
+        project=project,
+        runtime_root=runtime,
+        goal_id="loopx-turn-fixture",
+        timeout_seconds=10.0,
+        execute=True,
+        task_validator=lambda _p, _r: {"status": "passed", "validator_kind": "callback", "summary": "ok"},
+        writeback=lambda *_a, **_k: {"ok": True, "appended": True, "classification": "ok", "recommended_action": "wait"},
+        spend=lambda *_a, **_k: {"ok": True, "appended": True, "receipt": {"status": "committed"}},
+        scheduler=lambda *_a, **_k: {"ok": True, "completed": True, "acknowledged": True},
+        epoch_prefetch={
+            "enabled": True,
+            "context_epoch": "epoch-app-server",
+            "prefetch_command": ["cat", str(page_file)],
+            "source_ref": {"path": str(cap_file), "sha256": cap_sha},
+            "baseline_bytes": len(cap_raw.encode("utf-8")),
+            "timeout_ms": 2000,
+            "max_output_bytes": 4096,
+        },
+    )
+    assert run_res["status"] == "committed"
+    assert run_res["epoch_prefetch"]["operator"] == "KeepRaw"
+    assert run_res["epoch_prefetch"]["fallback_reason"] == "host_input_unmeasurable"
+    assert run_res["epoch_prefetch"]["bytes_saved"] == 0
+    assert run_res["epoch_prefetch"]["round_trips_saved"] == 0
+    assert len(seen_host_requests) == 1
+    assert seen_host_requests[0]["epoch_prefetch"]["operator"] == "KeepRaw"

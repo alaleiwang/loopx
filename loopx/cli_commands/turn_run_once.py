@@ -897,6 +897,10 @@ def execute_turn_run_once(
             )
 
         execution_started = bool(args.execute)
+        unmeasurable_operation_host = (
+            (args.host == "codex-cli" and bool(getattr(args, "codex_operation_tools", False)))
+            or (args.host == "dsh" and bool(getattr(args, "dsh_operation_module", None)))
+        )
         result = run_loopx_turn_once(
             payload,
             decision_capture_payload=decision,
@@ -938,6 +942,7 @@ def execute_turn_run_once(
             ) if raw_argv is not None and goal_admission is not None else None),
             epoch_prefetch=getattr(args, "epoch_prefetch_json", None),
             quiet_turn=quiet_turn_option,
+            **({"host_input_renderer": None} if unmeasurable_operation_host else {}),
         )
         if args.execute:
             result.update(drain_committed_turn_post_writeback_hooks(

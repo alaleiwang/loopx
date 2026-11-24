@@ -589,6 +589,23 @@ test("STAGE-THEN-SWAP-NET-SAVINGS token & cold-prefill gate rejects byte-shrink 
   assert.equal(genuineSavings.cold_prefill_amortization_tokens, 255);
   assert.equal(genuineSavings.amortized_net_savings_tokens, 1_445);
   assert.equal(genuineSavings.round_trips_saved, 1);
+
+  // 5. Unmeasurable host input fails closed to KeepRaw with typed fallback_reason=host_input_unmeasurable.
+  const unmeasurable = evaluateEpochPrefetchPromptGate({
+    has_inline_exploratory: true,
+    replace_exploratory_context: true,
+    host_input_measurable: false,
+    rendered_prompt_baseline_bytes: null,
+    rendered_prompt_delivered_bytes: null,
+    rendered_prompt_baseline_tokens: null,
+    rendered_prompt_delivered_tokens: null,
+    potential_bytes_saved: 6_000,
+    tokenizer,
+  });
+  assert.equal(unmeasurable.operator, "KeepRaw");
+  assert.equal(unmeasurable.fallback_reason, "host_input_unmeasurable");
+  assert.equal(unmeasurable.bytes_saved, 0);
+  assert.equal(unmeasurable.round_trips_saved, 0);
 });
 
 test("computeQuietTurnStateDigest ignores volatile read envelopes and detects real state changes", () => {

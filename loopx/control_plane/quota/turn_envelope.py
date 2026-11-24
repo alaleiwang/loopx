@@ -584,6 +584,7 @@ def evaluate_epoch_prefetch_prompt_gate(
     epoch_prefetch: Mapping[str, Any] | None = None,
     has_inline_exploratory: bool,
     replace_exploratory_context: bool,
+    host_input_measurable: bool = True,
     rendered_prompt_baseline_bytes: int | None,
     rendered_prompt_delivered_bytes: int | None,
     rendered_prompt_baseline_tokens: int | None,
@@ -597,6 +598,7 @@ def evaluate_epoch_prefetch_prompt_gate(
     payload: dict[str, Any] = {
         "has_inline_exploratory": has_inline_exploratory,
         "replace_exploratory_context": replace_exploratory_context,
+        "host_input_measurable": host_input_measurable,
         "rendered_prompt_baseline_bytes": rendered_prompt_baseline_bytes,
         "rendered_prompt_delivered_bytes": rendered_prompt_delivered_bytes,
         "rendered_prompt_baseline_tokens": rendered_prompt_baseline_tokens,

@@ -414,30 +414,18 @@ def _render_prompt(request: Mapping[str, Any], *, checked: Mapping[str, Any] | N
         model_request = {key: value for key, value in request.items() if key != "turn_envelope"}
         model_request["turn_authority"] = authority
     if isinstance(model_request.get("epoch_prefetch"), Mapping):
+        from .epoch_prefetch import strip_internal_epoch_prefetch_audit_fields
+
+        stripped = strip_internal_epoch_prefetch_audit_fields(model_request["epoch_prefetch"])
         compact_prefetch = {
             key: value
-            for key, value in model_request["epoch_prefetch"].items()
+            for key, value in stripped.items()
             if key not in {
                 "hydrated_text",
                 "header_fields",
                 "preserved_failure_facts",
                 "preserved_open_obligations",
                 "error_observation",
-                "potential_bytes_saved",
-                "net_savings_tokens",
-                "cold_prefill_amortization_tokens",
-                "amortized_net_savings_tokens",
-                "min_net_savings_tokens",
-                "baseline_tokens",
-                "hydrated_tokens",
-                "baseline_tokens_verified",
-                "tokenizer",
-                "rendered_prompt_baseline_bytes",
-                "rendered_prompt_delivered_bytes",
-                "rendered_prompt_delta_bytes",
-                "rendered_prompt_baseline_tokens",
-                "rendered_prompt_delivered_tokens",
-                "rendered_prompt_delta_tokens",
             }
         }
         model_request = {**dict(model_request), "epoch_prefetch": compact_prefetch}
