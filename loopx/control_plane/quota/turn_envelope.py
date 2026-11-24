@@ -572,14 +572,18 @@ def evaluate_quiet_turn(
     *,
     enabled: bool = True,
     quiet_noop_allowed: bool = True,
+    must_attempt: bool = False,
     state_changed: bool | None = None,
     current_state_digest: str | None = None,
     previous_state_digest: str | None = None,
+    work_contract: Mapping[str, Any] | None = None,
+    turn_envelope: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Evaluate Quiet-Turn zero-tax skip metadata via TS."""
     payload: dict[str, Any] = {
         "enabled": enabled,
         "quiet_noop_allowed": quiet_noop_allowed,
+        "must_attempt": must_attempt,
     }
     if state_changed is not None:
         payload["state_changed"] = state_changed
@@ -587,4 +591,8 @@ def evaluate_quiet_turn(
         payload["current_state_digest"] = current_state_digest
     if previous_state_digest is not None:
         payload["previous_state_digest"] = previous_state_digest
+    if work_contract is not None:
+        payload["work_contract"] = dict(work_contract)
+    if turn_envelope is not None:
+        payload["turn_envelope"] = dict(turn_envelope)
     return _turn_envelope_result("quiet_turn_evaluate", **payload)

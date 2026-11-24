@@ -4,6 +4,7 @@ import {BARE_SHA256_PATTERN} from "../content_digest.ts";
 import type {JsonObject} from "../effect_program.ts";
 import {EffectRuntimeRequestError} from "../effect_runtime_errors.ts";
 import {
+  jsonObject,
   optionalNonEmptyString,
   requireBoolean,
   requireJsonObject,
@@ -746,12 +747,83 @@ export function evaluateEpochPrefetchSwap(rawRequest: JsonObject): JsonObject {
   };
 }
 
+function optionalBooleanField(obj: JsonObject | null, key: string): boolean | null {
+  if (!obj || !Object.hasOwn(obj, key)) return null;
+  return typeof obj[key] === "boolean" ? obj[key] : null;
+}
+
+function resolveSingleContractQuietEligibility(contract: JsonObject): {
+  must_attempt: boolean;
+  explicitly_forbidden: boolean;
+  explicitly_allowed: boolean;
+} {
+  const decision = jsonObject(contract.decision);
+  const interaction = jsonObject(contract.interaction_contract) ?? jsonObject(decision?.interaction_contract);
+  const agentChannel = jsonObject(interaction?.agent_channel);
+  const action = jsonObject(contract.action) ?? jsonObject(decision?.action);
+
+  const mustAttempt =
+    optionalBooleanField(contract, "must_attempt") === true
+    || optionalBooleanField(decision, "must_attempt") === true
+    || agentChannel?.must_attempt === true
+    || action?.must_attempt === true;
+
+  const flags = [
+    optionalBooleanField(agentChannel, "quiet_noop_allowed"),
+    optionalBooleanField(action, "quiet_noop_allowed"),
+    optionalBooleanField(decision, "quiet_noop_allowed"),
+    optionalBooleanField(contract, "quiet_noop_allowed"),
+  ];
+  return {
+    must_attempt: mustAttempt,
+    explicitly_forbidden: flags.some((flag) => flag === false),
+    explicitly_allowed: flags.some((flag) => flag === true),
+  };
+}
+
+export function resolvePlanQuietNoopEligibility(plan: JsonObject): {
+  must_attempt: boolean;
+  quiet_noop_allowed: boolean;
+  source: "work_contract" | "turn_envelope" | "none";
+} {
+  const workContract = jsonObject(plan.work_contract);
+  const turnEnvelope = jsonObject(plan.turn_envelope);
+  if (!workContract && !turnEnvelope) {
+    return {must_attempt: false, quiet_noop_allowed: false, source: "none"};
+  }
+  const source = workContract ? "work_contract" : "turn_envelope";
+  const workCheck = workContract ? resolveSingleContractQuietEligibility(workContract) : null;
+  const envCheck = turnEnvelope ? resolveSingleContractQuietEligibility(turnEnvelope) : null;
+  const mustAttempt = (workCheck?.must_attempt ?? false) || (envCheck?.must_attempt ?? false);
+  const explicitlyForbidden =
+    (workCheck?.explicitly_forbidden ?? false) || (envCheck?.explicitly_forbidden ?? false);
+  const explicitlyAllowed =
+    (workCheck?.explicitly_allowed ?? false) || (envCheck?.explicitly_allowed ?? false);
+  const quietNoopAllowed = !mustAttempt && !explicitlyForbidden && explicitlyAllowed;
+  return {must_attempt: mustAttempt, quiet_noop_allowed: quietNoopAllowed, source};
+}
+
 export function evaluateQuietTurn(rawRequest: JsonObject): JsonObject {
   const enabled = rawRequest.enabled === undefined ? true : requireBoolean(rawRequest.enabled, "quiet_turn.enabled");
-  const quietNoopAllowed =
+  const requestedQuietNoop =
     rawRequest.quiet_noop_allowed === undefined
       ? true
       : requireBoolean(rawRequest.quiet_noop_allowed, "quiet_noop_allowed");
+  const requestedMustAttempt =
+    rawRequest.must_attempt === undefined
+      ? false
+      : requireBoolean(rawRequest.must_attempt, "must_attempt");
+  let contractMustAttempt = requestedMustAttempt;
+  let contractAllowsQuiet = true;
+  if (rawRequest.work_contract !== undefined || rawRequest.turn_envelope !== undefined) {
+    const eligibility = resolvePlanQuietNoopEligibility({
+      ...(rawRequest.work_contract !== undefined ? {work_contract: rawRequest.work_contract} : {}),
+      ...(rawRequest.turn_envelope !== undefined ? {turn_envelope: rawRequest.turn_envelope} : {}),
+    });
+    contractMustAttempt = contractMustAttempt || eligibility.must_attempt;
+    contractAllowsQuiet = eligibility.quiet_noop_allowed;
+  }
+  const quietNoopAllowed = requestedQuietNoop && !contractMustAttempt && contractAllowsQuiet;
   const currentStateDigest = optionalNonEmptyString(rawRequest.current_state_digest, "current_state_digest");
   const previousStateDigest = optionalNonEmptyString(rawRequest.previous_state_digest, "previous_state_digest");
   let stateChanged = rawRequest.state_changed === undefined

@@ -6,6 +6,7 @@ import {
   evaluateEpochPrefetchSwap,
   evaluateQuietTurn,
   planStageThenSwapPrefetch,
+  resolvePlanQuietNoopEligibility,
   validatePrefetchCommandSafety,
 } from '../../loopx/control_plane/quota/stage_then_swap.ts';
 import {updateNativeContextLifecycle} from '../../loopx/control_plane/quota/native_context_lifecycle.ts';
@@ -440,4 +441,81 @@ test("evaluateEpochPrefetchSwap enforces offset === 0, contiguous length, and so
   assert.equal(stringCmdMdTail.truncated, true);
   assert.equal(stringCmdMdTail.round_trips_saved, 0);
   assert.equal(stringCmdMdTail.bytes_saved, 0);
+});
+
+test("Quiet-Turn enforces canonical work_contract and legacy turn_envelope precedence over caller flags", () => {
+  const digest = "f".repeat(64);
+  // 1. Canonical v1 work_contract with mandatory work blocks skipping even if quiet_noop_allowed=true is requested.
+  const v1Mandatory = {
+    interaction_contract: {agent_channel: {must_attempt: true, delivery_allowed: true, quiet_noop_allowed: false}},
+  };
+  assert.deepEqual(resolvePlanQuietNoopEligibility({work_contract: v1Mandatory}), {
+    must_attempt: true,
+    quiet_noop_allowed: false,
+    source: "work_contract",
+  });
+  const blockedV1 = evaluateQuietTurn({
+    enabled: true,
+    quiet_noop_allowed: true,
+    current_state_digest: digest,
+    previous_state_digest: digest,
+    work_contract: v1Mandatory,
+  });
+  assert.equal(blockedV1.skipped, false);
+  assert.equal(blockedV1.quiet_noop_allowed, false);
+  assert.equal(blockedV1.reason, "quiet_noop_disallowed");
+
+  // 2. Legacy v0 turn_envelope with mandatory work also refuses skipping even with quiet_noop_allowed=true.
+  const v0Mandatory = {
+    interaction_contract: {agent_channel: {must_attempt: true, delivery_allowed: false, quiet_noop_allowed: false}},
+  };
+  assert.deepEqual(resolvePlanQuietNoopEligibility({turn_envelope: v0Mandatory}), {
+    must_attempt: true,
+    quiet_noop_allowed: false,
+    source: "turn_envelope",
+  });
+  const blockedV0 = evaluateQuietTurn({
+    enabled: true,
+    quiet_noop_allowed: true,
+    current_state_digest: digest,
+    previous_state_digest: digest,
+    turn_envelope: v0Mandatory,
+  });
+  assert.equal(blockedV0.skipped, false);
+  assert.equal(blockedV0.quiet_noop_allowed, false);
+
+  // 3. Idle v1 work_contract (must_attempt=false, quiet_noop_allowed=true) permits unchanged skip, while caller cap false restricts.
+  const v1Idle = {
+    interaction_contract: {agent_channel: {must_attempt: false, delivery_allowed: false, quiet_noop_allowed: true}},
+  };
+  const skippedIdle = evaluateQuietTurn({
+    enabled: true,
+    quiet_noop_allowed: true,
+    current_state_digest: digest,
+    previous_state_digest: digest,
+    work_contract: v1Idle,
+  });
+  assert.equal(skippedIdle.skipped, true);
+  assert.equal(skippedIdle.reason, "unchanged_state");
+
+  const restrictedIdle = evaluateQuietTurn({
+    enabled: true,
+    quiet_noop_allowed: false,
+    current_state_digest: digest,
+    previous_state_digest: digest,
+    work_contract: v1Idle,
+  });
+  assert.equal(restrictedIdle.skipped, false);
+  assert.equal(restrictedIdle.quiet_noop_allowed, false);
+
+  // 4. Empty contract fails closed (does not default quiet_noop_allowed to true).
+  const emptyContract = evaluateQuietTurn({
+    enabled: true,
+    quiet_noop_allowed: true,
+    current_state_digest: digest,
+    previous_state_digest: digest,
+    work_contract: {},
+  });
+  assert.equal(emptyContract.skipped, false);
+  assert.equal(emptyContract.quiet_noop_allowed, false);
 });

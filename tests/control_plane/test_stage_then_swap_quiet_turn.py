@@ -33,6 +33,7 @@ from loopx.control_plane.turn_driver.decision_capture import write_decision_capt
 from loopx.control_plane.turn_driver.epoch_prefetch import resolve_or_execute_epoch_prefetch
 from loopx.control_plane.turn_driver.journal_store import turn_journal_path
 from benchmark.runtime.session_observation import collect_context_policy_telemetry
+from loopx.todos import add_goal_todo, complete_goal_todo
 from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
 from tests.test_loopx_turn_driver import _write_live_fixture
 
@@ -74,6 +75,35 @@ def _write_generic_host_and_validator(tmp_path: Path, seen_log: Path) -> tuple[P
     validator = tmp_path / "validator.py"
     validator.write_text("import sys; sys.stdin.read()\n", encoding="utf-8")
     return runner, validator
+
+
+def _switch_fixture_to_idle_monitor(registry: Path, runtime: Path) -> None:
+    """Close the open executable fixture Todo and leave one non-due monitor_task."""
+    add_goal_todo(
+        registry_path=registry,
+        runtime_root_arg=str(runtime),
+        goal_id="loopx-turn-fixture",
+        role="agent",
+        text="Observe public fixture quietly.",
+        task_class="continuous_monitor",
+        claimed_by="codex-fixture",
+        monitor_metadata={
+            "target_key": "quiet-public-target",
+            "cadence": "1h",
+            "next_due_at": "2099-01-01T00:00:00+00:00",
+            "watch_only": "true",
+        },
+    )
+    complete_goal_todo(
+        registry_path=registry,
+        runtime_root_arg=str(runtime),
+        goal_id="loopx-turn-fixture",
+        todo_id="todo_fixture0001",
+        agent_id="codex-fixture",
+        claimed_by="codex-fixture",
+        evidence="Fixture executable step settled before quiet monitor wait.",
+        no_followup=True,
+    )
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
@@ -503,8 +533,35 @@ def test_quiet_turn_zero_tax_skip_and_codex_cli_prompt_rendering(
     assert r1["status"] == "scheduler_action_required" and host_calls["n"] == 1
     assert r1["quiet_turn"]["skipped"] is False
 
-    # Second Turn with unchanged state digest skips BEFORE host/prefetch/quota spend.
+    # Open executable Todo MUST NOT be skipped even if caller passes quiet_noop_allowed=True.
+    plan_open_mandatory = _plan("qt-open-mandatory")
+    r_open = run_loopx_turn_once(
+        plan_open_mandatory,
+        host_runner=fake_host,
+        project=project,
+        runtime_root=runtime,
+        goal_id="loopx-turn-fixture",
+        timeout_seconds=10.0,
+        execute=True,
+        task_validator=lambda p, r: {"status": "passed", "validator_kind": "callback", "summary": "ok"},
+        writeback=ok_noop,
+        spend=lambda *a, **k: {"ok": True, "appended": True, "receipt": {"status": "committed"}},
+        scheduler=lambda *a, **k: {"ok": True, "acknowledged": True},
+        quiet_turn={
+            "enabled": True,
+            "quiet_noop_allowed": True,
+            "current_state_digest": digest,
+            "skip_host_when_unchanged": True,
+        },
+    )
+    assert r_open["status"] == "scheduler_action_required" and host_calls["n"] == 2
+    assert r_open["quiet_turn"]["skipped"] is False
+    assert r_open["quiet_turn"]["quiet_noop_allowed"] is False
+
+    # Once open work is settled and only a non-due monitor remains, unchanged state skips with zero tax.
+    _switch_fixture_to_idle_monitor(registry, runtime)
     plan_second = _plan("qt-2")
+    assert plan_second["route"]["kind"] == "wait"
     r2 = run_loopx_turn_once(
         plan_second,
         host_runner=fake_host,
@@ -529,7 +586,7 @@ def test_quiet_turn_zero_tax_skip_and_codex_cli_prompt_rendering(
         },
     )
     assert r2["status"] == "skipped"
-    assert host_calls["n"] == 1  # Host never invoked!
+    assert host_calls["n"] == 2  # Host never invoked for quiet-noop wait Turn!
     assert r2["quota_slot_spend_count"] == 0
     assert r2["quiet_turn"]["skipped"] is True
     assert r2["quiet_turn"]["zero_tax"] is True
@@ -860,9 +917,12 @@ def test_quiet_turn_failed_host_does_not_skip_next_turn_records_skip_telemetry_a
     assert r2["ok"] is True
     assert admit_calls["n"] == 2 and host_calls["n"] == 2
 
-    # Turn 3 with unchanged digest skips BEFORE admit_start() / host_runner and records durable skip receipt.
+    # Switch to non-due monitor wait Turn: unchanged digest now skips BEFORE admit_start() / host_runner.
+    _switch_fixture_to_idle_monitor(registry, runtime)
+    skip_plan = _plan("qt-skip-3")
+    assert skip_plan["route"]["kind"] == "wait"
     r3 = run_loopx_turn_once(
-        _plan("qt-skip-3"),
+        skip_plan,
         host_runner=fake_host,
         admit_start=fake_admit,
         project=project,
@@ -1472,3 +1532,521 @@ def test_codex_cli_prompt_single_emission_and_rendered_prompt_net_byte_gate(tmp_
     assert replaced_ep["bytes_saved"] == min(7061, real_saved)
     assert replaced_ep["rendered_prompt_baseline_bytes"] == baseline_prompt_bytes
     assert replaced_ep["rendered_prompt_delivered_bytes"] == replaced_prompt_bytes
+
+
+def _quiet_turn_fixture_callbacks(seen_hosts: list[str] | None = None, admit_counter: dict[str, int] | None = None):
+    def fake_admit(_payload: dict) -> dict:
+        if admit_counter is not None:
+            admit_counter["n"] += 1
+        return {"admitted": True}
+
+    def fake_host(req: dict) -> dict:
+        if seen_hosts is not None:
+            seen_hosts.append(req["turn_key"])
+        return {
+            "schema_version": "loopx_turn_result_v0",
+            "turn_key": req["turn_key"],
+            "result_kind": "validated_progress",
+            "completed_phases": ["host_execute", "typed_result"],
+            "classification": "quiet_probe",
+            "recommended_action": "wait",
+            "next_action": "wait",
+            "delivery_batch_scale": "single_surface",
+            "delivery_outcome": "outcome_progress",
+            "vision_unchanged_reason": "Unchanged state.",
+            "summary": "Fixture host turn completed.",
+            "work_evidence": ["artifact:turn-ok"],
+            "validation_evidence": ["check:turn-ok"],
+        }
+
+    def ok_noop(*_args: object, **_kwargs: object) -> dict[str, object]:
+        return {"ok": True, "appended": True, "classification": "quiet_probe", "recommended_action": "wait"}
+
+    return fake_admit, fake_host, ok_noop
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_quiet_turn_never_skips_mandatory_todo_or_breaks_default_off_wait_across_file_and_sqlite(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
+) -> None:
+    if provider == "sqlite":
+        isolate_sqlite_runtime(tmp_path, monkeypatch)
+    project, runtime, registry = _write_live_fixture(tmp_path, provider=provider)
+    route = ["--registry", str(registry), "--runtime-root", str(runtime)]
+    from loopx.control_plane.turn_driver.executor import run_loopx_turn_once
+
+    def _plan(turn_id: str) -> dict:
+        c, p = _invoke_cli(
+            route,
+            [
+                "turn",
+                "plan",
+                "--goal-id",
+                "loopx-turn-fixture",
+                "--agent-id",
+                "codex-fixture",
+                "--turn-instance-id",
+                turn_id,
+                "--host",
+                "generic-cli",
+                "--execution-mode",
+                "isolated-headless",
+                "--scheduler-owner",
+                "outer_controller",
+                "--include-transaction-detail",
+            ],
+        )
+        assert c == 0, p
+        return p
+
+    digest = "a" * 64
+    seen_hosts: list[str] = []
+    admit_calls = {"n": 0}
+    fake_admit, fake_host, ok_noop = _quiet_turn_fixture_callbacks(seen_hosts, admit_calls)
+    qt_cfg = {
+        "enabled": True,
+        "quiet_noop_allowed": True,
+        "current_state_digest": digest,
+        "skip_host_when_unchanged": True,
+    }
+
+    # Seed baseline state_digest via a settled Turn 1.
+    r1 = run_loopx_turn_once(
+        _plan("seed-1"),
+        host_runner=fake_host,
+        admit_start=fake_admit,
+        project=project,
+        runtime_root=runtime,
+        goal_id="loopx-turn-fixture",
+        timeout_seconds=10.0,
+        execute=True,
+        task_validator=lambda p, r: {"status": "passed", "validator_kind": "callback", "summary": "ok"},
+        writeback=ok_noop,
+        spend=lambda *a, **k: {"ok": True, "appended": True, "receipt": {"status": "committed"}},
+        scheduler=lambda *a, **k: {"ok": True, "acknowledged": True},
+        quiet_turn=qt_cfg,
+    )
+    assert r1["ok"] is True and admit_calls["n"] == 1 and len(seen_hosts) == 1
+
+    # Turn 2 still has open Todo (must_attempt=True, quiet_noop_allowed=False) -> CANNOT skip!
+    open_plan = _plan("mandatory-open-2")
+    assert open_plan["work_contract"]["interaction_contract"]["agent_channel"]["must_attempt"] is True
+    assert open_plan["work_contract"]["interaction_contract"]["agent_channel"]["quiet_noop_allowed"] is False
+    r2 = run_loopx_turn_once(
+        open_plan,
+        host_runner=fake_host,
+        admit_start=fake_admit,
+        project=project,
+        runtime_root=runtime,
+        goal_id="loopx-turn-fixture",
+        timeout_seconds=10.0,
+        execute=True,
+        task_validator=lambda p, r: {"status": "passed", "validator_kind": "callback", "summary": "ok"},
+        writeback=ok_noop,
+        spend=lambda *a, **k: {"ok": True, "appended": True, "receipt": {"status": "committed"}},
+        scheduler=lambda *a, **k: {"ok": True, "acknowledged": True},
+        quiet_turn=qt_cfg,
+    )
+    assert r2["status"] == "scheduler_action_required"
+    assert r2["quiet_turn"]["skipped"] is False
+    assert r2["quiet_turn"]["quiet_noop_allowed"] is False
+    assert admit_calls["n"] == 2 and len(seen_hosts) == 2
+
+    # Legacy v0 envelope with must_attempt=True, quiet_noop_allowed=False MUST also refuse skipping.
+    import copy
+    from loopx.control_plane.quota.turn_envelope import build_turn_envelope
+
+    open_plan_v0 = _plan("v0-mandatory-1")
+    v0_mandatory_plan = copy.deepcopy(open_plan_v0)
+    v0_mandatory_plan["schema_version"] = "loopx_turn_plan_v0"
+    v0_mandatory_plan["turn_envelope"] = {
+        **build_turn_envelope(open_plan_v0["work_contract"]),
+        "interaction_contract": {
+            "agent_channel": {"must_attempt": True, "delivery_allowed": True, "quiet_noop_allowed": False}
+        },
+    }
+    for key in ("work_contract", "source_decision_hash", "detail_ref"):
+        v0_mandatory_plan.pop(key, None)
+    r_v0 = run_loopx_turn_once(
+        v0_mandatory_plan,
+        host_runner=fake_host,
+        admit_start=fake_admit,
+        project=project,
+        runtime_root=runtime,
+        goal_id="loopx-turn-fixture",
+        timeout_seconds=10.0,
+        execute=True,
+        require_decision_capture=False,
+        task_validator=lambda p, r: {"status": "passed", "validator_kind": "callback", "summary": "ok"},
+        writeback=ok_noop,
+        spend=lambda *a, **k: {"ok": True, "appended": True, "receipt": {"status": "committed"}},
+        scheduler=lambda *a, **k: {"ok": True, "acknowledged": True},
+        quiet_turn=qt_cfg,
+    )
+    assert r_v0["status"] == "scheduler_action_required"
+    assert r_v0["quiet_turn"]["skipped"] is False
+    assert admit_calls["n"] == 3 and len(seen_hosts) == 3
+
+    # Switch to non-due monitor wait Turn -> default-off (quiet_turn=False) preserves exact ValueError parity!
+    _switch_fixture_to_idle_monitor(registry, runtime)
+    wait_plan = _plan("idle-wait-1")
+    assert wait_plan["route"]["kind"] == "wait"
+    assert wait_plan["work_contract"]["interaction_contract"]["agent_channel"]["must_attempt"] is False
+    assert wait_plan["work_contract"]["interaction_contract"]["agent_channel"]["quiet_noop_allowed"] is True
+    with pytest.raises(ValueError, match="LoopX Turn route is not host executable"):
+        run_loopx_turn_once(
+            wait_plan,
+            host_runner=fake_host,
+            admit_start=fake_admit,
+            project=project,
+            runtime_root=runtime,
+            goal_id="loopx-turn-fixture",
+            timeout_seconds=10.0,
+            execute=True,
+            task_validator=lambda p, r: {"status": "passed", "validator_kind": "callback", "summary": "ok"},
+            writeback=ok_noop,
+            spend=lambda *a, **k: {"ok": True, "appended": True, "receipt": {"status": "committed"}},
+            scheduler=lambda *a, **k: {"ok": True, "acknowledged": True},
+            quiet_turn=False,
+        )
+    assert admit_calls["n"] == 3 and len(seen_hosts) == 3
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_quiet_turn_skip_replay_idempotency_and_post_skip_host_guard(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
+) -> None:
+    if provider == "sqlite":
+        isolate_sqlite_runtime(tmp_path, monkeypatch)
+    project, runtime, registry = _write_live_fixture(tmp_path, provider=provider)
+    route = ["--registry", str(registry), "--runtime-root", str(runtime)]
+    from loopx.control_plane.turn_driver.executor import run_loopx_turn_once
+
+    def _plan(turn_id: str) -> dict:
+        c, p = _invoke_cli(
+            route,
+            [
+                "turn",
+                "plan",
+                "--goal-id",
+                "loopx-turn-fixture",
+                "--agent-id",
+                "codex-fixture",
+                "--turn-instance-id",
+                turn_id,
+                "--host",
+                "generic-cli",
+                "--execution-mode",
+                "isolated-headless",
+                "--scheduler-owner",
+                "outer_controller",
+                "--include-transaction-detail",
+            ],
+        )
+        assert c == 0, p
+        return p
+
+    digest_v1 = "b" * 64
+    digest_v2 = "c" * 64
+    seen_hosts: list[str] = []
+    admit_calls = {"n": 0}
+    fake_admit, fake_host, ok_noop = _quiet_turn_fixture_callbacks(seen_hosts, admit_calls)
+    qt_v1 = {
+        "enabled": True,
+        "current_state_digest": digest_v1,
+        "skip_host_when_unchanged": True,
+    }
+
+    # Commit initial digest on Turn 1, then move to non-due monitor wait Turn.
+    r1 = run_loopx_turn_once(
+        _plan("seed-skip-1"),
+        host_runner=fake_host,
+        admit_start=fake_admit,
+        project=project,
+        runtime_root=runtime,
+        goal_id="loopx-turn-fixture",
+        timeout_seconds=10.0,
+        execute=True,
+        task_validator=lambda p, r: {"status": "passed", "validator_kind": "callback", "summary": "ok"},
+        writeback=ok_noop,
+        spend=lambda *a, **k: {"ok": True, "appended": True, "receipt": {"status": "committed"}},
+        scheduler=lambda *a, **k: {"ok": True, "acknowledged": True},
+        quiet_turn=qt_v1,
+    )
+    assert r1["ok"] is True and admit_calls["n"] == 1 and len(seen_hosts) == 1
+
+    _switch_fixture_to_idle_monitor(registry, runtime)
+    skip_plan = _plan("quiet-skip-once")
+    turn_key = skip_plan["transaction"]["turn_key"]
+
+    r_skip = run_loopx_turn_once(
+        skip_plan,
+        host_runner=fake_host,
+        admit_start=fake_admit,
+        project=project,
+        runtime_root=runtime,
+        goal_id="loopx-turn-fixture",
+        timeout_seconds=10.0,
+        execute=True,
+        task_validator=lambda p, r: {"status": "passed", "validator_kind": "callback", "summary": "ok"},
+        writeback=ok_noop,
+        spend=lambda *a, **k: {"ok": True, "appended": True, "receipt": {"status": "committed"}},
+        scheduler=lambda *a, **k: {"ok": True, "acknowledged": True},
+        quiet_turn=qt_v1,
+    )
+    assert r_skip["status"] == "skipped" and r_skip["replayed"] is False
+    assert admit_calls["n"] == 1 and len(seen_hosts) == 1
+
+    goal_root = runtime / "goals" / "loopx-turn-fixture"
+    skip_file = goal_root / "quiet_turn" / "skips" / f"{hashlib.sha256(turn_key.encode('utf-8')).hexdigest()}.json"
+    sqlite_path = goal_root / "turn_prefetch_state.sqlite"
+    orig_file_bytes = skip_file.read_bytes()
+    orig_file_mtime_ns = skip_file.stat().st_mtime_ns
+    with closing(sqlite3.connect(sqlite_path, timeout=5.0)) as conn:
+        sqlite_rows_before = conn.execute(
+            "SELECT turn_key, scope_key, state_digest, receipt_json, recorded_at FROM quiet_turn_skips ORDER BY turn_key"
+        ).fetchall()
+    assert len(sqlite_rows_before) == 1
+
+    # Retry 1: exact same Turn identity -> terminal replay, File & SQLite skip receipts UNTOUCHED!
+    r_retry_same = run_loopx_turn_once(
+        skip_plan,
+        host_runner=fake_host,
+        admit_start=fake_admit,
+        project=project,
+        runtime_root=runtime,
+        goal_id="loopx-turn-fixture",
+        timeout_seconds=10.0,
+        execute=True,
+        task_validator=lambda p, r: {"status": "passed", "validator_kind": "callback", "summary": "ok"},
+        writeback=ok_noop,
+        spend=lambda *a, **k: {"ok": True, "appended": True, "receipt": {"status": "committed"}},
+        scheduler=lambda *a, **k: {"ok": True, "acknowledged": True},
+        quiet_turn=qt_v1,
+    )
+    assert r_retry_same["status"] == "skipped" and r_retry_same["replayed"] is True
+    assert r_retry_same["quiet_turn"]["replayed"] is True
+    assert admit_calls["n"] == 1 and len(seen_hosts) == 1
+    assert skip_file.read_bytes() == orig_file_bytes
+    assert skip_file.stat().st_mtime_ns == orig_file_mtime_ns
+    with closing(sqlite3.connect(sqlite_path, timeout=5.0)) as conn:
+        assert conn.execute(
+            "SELECT turn_key, scope_key, state_digest, receipt_json, recorded_at FROM quiet_turn_skips ORDER BY turn_key"
+        ).fetchall() == sqlite_rows_before
+
+    # Retry 2: same Turn identity after state_digest changes -> MUST still replay skip & block admission/host!
+    r_retry_changed_digest = run_loopx_turn_once(
+        skip_plan,
+        host_runner=fake_host,
+        admit_start=fake_admit,
+        project=project,
+        runtime_root=runtime,
+        goal_id="loopx-turn-fixture",
+        timeout_seconds=10.0,
+        execute=True,
+        task_validator=lambda p, r: {"status": "passed", "validator_kind": "callback", "summary": "ok"},
+        writeback=ok_noop,
+        spend=lambda *a, **k: {"ok": True, "appended": True, "receipt": {"status": "committed"}},
+        scheduler=lambda *a, **k: {"ok": True, "acknowledged": True},
+        quiet_turn={"enabled": True, "current_state_digest": digest_v2, "state_changed": True, "skip_host_when_unchanged": True},
+    )
+    assert r_retry_changed_digest["status"] == "skipped" and r_retry_changed_digest["replayed"] is True
+    assert r_retry_changed_digest["quiet_turn"]["state_digest"] == digest_v1
+    assert admit_calls["n"] == 1 and len(seen_hosts) == 1
+
+    # Retry 3: same Turn identity with quiet_turn=False -> MUST still block host invocation & journal creation!
+    r_retry_disabled = run_loopx_turn_once(
+        skip_plan,
+        host_runner=fake_host,
+        admit_start=fake_admit,
+        project=project,
+        runtime_root=runtime,
+        goal_id="loopx-turn-fixture",
+        timeout_seconds=10.0,
+        execute=True,
+        task_validator=lambda p, r: {"status": "passed", "validator_kind": "callback", "summary": "ok"},
+        writeback=ok_noop,
+        spend=lambda *a, **k: {"ok": True, "appended": True, "receipt": {"status": "committed"}},
+        scheduler=lambda *a, **k: {"ok": True, "acknowledged": True},
+        quiet_turn=False,
+    )
+    assert r_retry_disabled["status"] == "skipped" and r_retry_disabled["replayed"] is True
+    assert admit_calls["n"] == 1 and len(seen_hosts) == 1
+    assert not turn_journal_path(runtime, goal_id="loopx-turn-fixture", turn_key=turn_key).exists()
+    assert skip_file.read_bytes() == orig_file_bytes
+    assert skip_file.stat().st_mtime_ns == orig_file_mtime_ns
+    assert collect_context_policy_telemetry(runtime, goal_id="loopx-turn-fixture")["quiet_turn_skips"] == 1
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_quiet_turn_skip_single_store_crash_healing_and_fail_closed_conflicts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
+) -> None:
+    if provider == "sqlite":
+        isolate_sqlite_runtime(tmp_path, monkeypatch)
+    project, runtime, registry = _write_live_fixture(tmp_path, provider=provider)
+    route = ["--registry", str(registry), "--runtime-root", str(runtime)]
+    from loopx.control_plane.turn_driver.executor import run_loopx_turn_once
+
+    def _plan(turn_id: str) -> dict:
+        c, p = _invoke_cli(
+            route,
+            [
+                "turn",
+                "plan",
+                "--goal-id",
+                "loopx-turn-fixture",
+                "--agent-id",
+                "codex-fixture",
+                "--turn-instance-id",
+                turn_id,
+                "--host",
+                "generic-cli",
+                "--execution-mode",
+                "isolated-headless",
+                "--scheduler-owner",
+                "outer_controller",
+                "--include-transaction-detail",
+            ],
+        )
+        assert c == 0, p
+        return p
+
+    digest = "d" * 64
+    seen_hosts: list[str] = []
+    admit_calls = {"n": 0}
+    fake_admit, fake_host, ok_noop = _quiet_turn_fixture_callbacks(seen_hosts, admit_calls)
+    qt_cfg = {"enabled": True, "current_state_digest": digest, "skip_host_when_unchanged": True}
+
+    run_loopx_turn_once(
+        _plan("heal-seed"),
+        host_runner=fake_host,
+        admit_start=fake_admit,
+        project=project,
+        runtime_root=runtime,
+        goal_id="loopx-turn-fixture",
+        timeout_seconds=10.0,
+        execute=True,
+        task_validator=lambda p, r: {"status": "passed", "validator_kind": "callback", "summary": "ok"},
+        writeback=ok_noop,
+        spend=lambda *a, **k: {"ok": True, "appended": True, "receipt": {"status": "committed"}},
+        scheduler=lambda *a, **k: {"ok": True, "acknowledged": True},
+        quiet_turn=qt_cfg,
+    )
+    _switch_fixture_to_idle_monitor(registry, runtime)
+    skip_plan = _plan("heal-skip")
+    turn_key = skip_plan["transaction"]["turn_key"]
+    r_skip = run_loopx_turn_once(
+        skip_plan,
+        host_runner=fake_host,
+        admit_start=fake_admit,
+        project=project,
+        runtime_root=runtime,
+        goal_id="loopx-turn-fixture",
+        timeout_seconds=10.0,
+        execute=True,
+        task_validator=lambda p, r: {"status": "passed", "validator_kind": "callback", "summary": "ok"},
+        writeback=ok_noop,
+        spend=lambda *a, **k: {"ok": True, "appended": True, "receipt": {"status": "committed"}},
+        scheduler=lambda *a, **k: {"ok": True, "acknowledged": True},
+        quiet_turn=qt_cfg,
+    )
+    assert r_skip["status"] == "skipped" and admit_calls["n"] == 1 and len(seen_hosts) == 1
+
+    goal_root = runtime / "goals" / "loopx-turn-fixture"
+    skip_file = goal_root / "quiet_turn" / "skips" / f"{hashlib.sha256(turn_key.encode('utf-8')).hexdigest()}.json"
+    sqlite_path = goal_root / "turn_prefetch_state.sqlite"
+    orig_bytes = skip_file.read_bytes()
+    orig_payload = json.loads(orig_bytes.decode("utf-8"))
+
+    # 1. Drop SQLite row only -> replay crash-heals SQLite while leaving File untouched.
+    with closing(sqlite3.connect(sqlite_path, timeout=5.0)) as conn:
+        conn.execute("DELETE FROM quiet_turn_skips WHERE turn_key = ?", (turn_key,))
+        conn.commit()
+    mtime_before_heal = skip_file.stat().st_mtime_ns
+    r_heal_sql = run_loopx_turn_once(
+        skip_plan,
+        host_runner=fake_host,
+        admit_start=fake_admit,
+        project=project,
+        runtime_root=runtime,
+        goal_id="loopx-turn-fixture",
+        timeout_seconds=10.0,
+        execute=True,
+        task_validator=lambda p, r: {"status": "passed", "validator_kind": "callback", "summary": "ok"},
+        writeback=ok_noop,
+        spend=lambda *a, **k: {"ok": True, "appended": True, "receipt": {"status": "committed"}},
+        scheduler=lambda *a, **k: {"ok": True, "acknowledged": True},
+        quiet_turn=False,
+    )
+    assert r_heal_sql["status"] == "skipped" and r_heal_sql["replayed"] is True
+    assert skip_file.stat().st_mtime_ns == mtime_before_heal
+    with closing(sqlite3.connect(sqlite_path, timeout=5.0)) as conn:
+        healed_row = conn.execute(
+            "SELECT recorded_at, receipt_json FROM quiet_turn_skips WHERE turn_key = ?",
+            (turn_key,),
+        ).fetchone()
+    assert healed_row is not None and healed_row[0] == orig_payload["recorded_at"]
+
+    # 2. Delete File skip receipt only -> replay crash-heals File with identical recorded_at & skips host!
+    skip_file.unlink()
+    r_heal_file = run_loopx_turn_once(
+        skip_plan,
+        host_runner=fake_host,
+        admit_start=fake_admit,
+        project=project,
+        runtime_root=runtime,
+        goal_id="loopx-turn-fixture",
+        timeout_seconds=10.0,
+        execute=True,
+        task_validator=lambda p, r: {"status": "passed", "validator_kind": "callback", "summary": "ok"},
+        writeback=ok_noop,
+        spend=lambda *a, **k: {"ok": True, "appended": True, "receipt": {"status": "committed"}},
+        scheduler=lambda *a, **k: {"ok": True, "acknowledged": True},
+        quiet_turn=qt_cfg,
+    )
+    assert r_heal_file["status"] == "skipped" and r_heal_file["replayed"] is True
+    assert json.loads(skip_file.read_text(encoding="utf-8")) == orig_payload
+    assert admit_calls["n"] == 1 and len(seen_hosts) == 1
+
+    # 3. Conflict between File and SQLite skip receipts MUST fail closed without invoking Host.
+    tampered = dict(orig_payload)
+    tampered["state_digest"] = "0" * 64
+    skip_file.write_text(json.dumps(tampered), encoding="utf-8")
+    with pytest.raises(ValueError, match="Conflicting File and SQLite Quiet-Turn skip receipts"):
+        run_loopx_turn_once(
+            skip_plan,
+            host_runner=fake_host,
+            admit_start=fake_admit,
+            project=project,
+            runtime_root=runtime,
+            goal_id="loopx-turn-fixture",
+            timeout_seconds=10.0,
+            execute=True,
+            task_validator=lambda p, r: {"status": "passed", "validator_kind": "callback", "summary": "ok"},
+            writeback=ok_noop,
+            spend=lambda *a, **k: {"ok": True, "appended": True, "receipt": {"status": "committed"}},
+            scheduler=lambda *a, **k: {"ok": True, "acknowledged": True},
+            quiet_turn=qt_cfg,
+        )
+    assert admit_calls["n"] == 1 and len(seen_hosts) == 1
+
+    # 4. Corrupt File skip receipt MUST fail closed without falling back to Host.
+    skip_file.write_text("{corrupt", encoding="utf-8")
+    with pytest.raises(ValueError, match="Corrupt File Quiet-Turn skip receipt"):
+        run_loopx_turn_once(
+            skip_plan,
+            host_runner=fake_host,
+            admit_start=fake_admit,
+            project=project,
+            runtime_root=runtime,
+            goal_id="loopx-turn-fixture",
+            timeout_seconds=10.0,
+            execute=True,
+            task_validator=lambda p, r: {"status": "passed", "validator_kind": "callback", "summary": "ok"},
+            writeback=ok_noop,
+            spend=lambda *a, **k: {"ok": True, "appended": True, "receipt": {"status": "committed"}},
+            scheduler=lambda *a, **k: {"ok": True, "acknowledged": True},
+            quiet_turn=qt_cfg,
+        )
+    assert admit_calls["n"] == 1 and len(seen_hosts) == 1
