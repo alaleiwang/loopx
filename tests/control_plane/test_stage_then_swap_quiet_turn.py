@@ -2157,14 +2157,35 @@ def test_stage_then_swap_token_gate_blocks_byte_shrink_when_tokens_grow_or_fail_
     assert blocked_ep["bytes_saved"] == 0
     assert blocked_ep["round_trips_saved"] == 0
     assert blocked_ep["rendered_prompt_baseline_bytes"] == raw_bytes
-    assert blocked_ep["rendered_prompt_delivered_bytes"] < raw_bytes
-    assert blocked_ep["rendered_prompt_delta_bytes"] < -1500
     assert blocked_ep["rendered_prompt_baseline_tokens"] == raw_tokens
-    assert blocked_ep["rendered_prompt_delivered_tokens"] > raw_tokens
-    assert blocked_ep["rendered_prompt_delta_tokens"] > 300
     assert blocked_ep["net_savings_tokens"] < 0
+    assert blocked_ep["amortized_net_savings_tokens"] < 0
     assert blocked["exploratory_context"] == raw_req["exploratory_context"]
-    assert dense_hydrated not in _prompt(blocked)
+    blocked_delivered_prompt = _prompt(blocked)
+    assert dense_hydrated not in blocked_delivered_prompt
+    blocked_delivered_bytes = len(blocked_delivered_prompt.encode("utf-8"))
+    blocked_delivered_tok_pair = count_verifiable_tokens(blocked_delivered_prompt)
+    assert blocked_delivered_tok_pair is not None
+    assert blocked_ep["rendered_prompt_delivered_bytes"] == blocked_delivered_bytes
+    assert blocked_ep["rendered_prompt_delta_bytes"] == blocked_delivered_bytes - raw_bytes
+    assert blocked_ep["rendered_prompt_delivered_tokens"] == blocked_delivered_tok_pair[0]
+    assert blocked_ep["rendered_prompt_delta_tokens"] == blocked_delivered_tok_pair[0] - raw_tokens
+
+    # Custom host renderer that includes audit telemetry converges on stabilized KeepRaw bytes and tokens.
+    def _custom_keep_renderer(req: dict) -> str:
+        return json.dumps(req, sort_keys=True, separators=(",", ":"))
+
+    custom_blocked = apply_turn_epoch_prefetch_to_request(
+        raw_req,
+        dense_receipt,
+        replace_exploratory_context=True,
+        host_input_renderer=_custom_keep_renderer,
+    )
+    custom_ep = custom_blocked["epoch_prefetch"]
+    custom_prompt = _custom_keep_renderer(custom_blocked)
+    assert custom_ep["operator"] == "KeepRaw"
+    assert custom_ep["rendered_prompt_delivered_bytes"] == len(custom_prompt.encode("utf-8"))
+    assert custom_ep["rendered_prompt_delivered_tokens"] == count_verifiable_tokens(custom_prompt)[0]
 
     # 2. Marginal positive token savings (~120 tokens) that fail cold-prefill amortization (~265 tokens) -> KeepRaw!
     marginal_obs = " ".join(f"item{i}" for i in range(110))
@@ -2193,6 +2214,11 @@ def test_stage_then_swap_token_gate_blocks_byte_shrink_when_tokens_grow_or_fail_
     )
     assert failing_est["epoch_prefetch"]["operator"] == "KeepRaw"
     assert failing_est["epoch_prefetch"]["fallback_reason"] == "token_estimation_unavailable"
+    assert failing_est["epoch_prefetch"]["rendered_prompt_delivered_bytes"] == len(
+        _prompt(failing_est).encode("utf-8")
+    )
+    assert "rendered_prompt_delivered_tokens" not in failing_est["epoch_prefetch"]
+    assert "rendered_prompt_delta_tokens" not in failing_est["epoch_prefetch"]
 
     no_source_req = build_loopx_turn_host_request(plan)
     unverified_ext = apply_turn_epoch_prefetch_to_request(
@@ -2618,6 +2644,74 @@ def test_generic_cli_stdin_gate_rejects_codex_passing_counterexample_and_commits
     assert "hydrated_text" not in ce_host_entry["raw_stdin"]
     assert "[Stage-then-Swap EpochReset Receipt" not in ce_host_entry["raw_stdin"]
 
+    ce_stdin = ce_host_entry["raw_stdin"]
+    ce_stdin_bytes = len(ce_stdin.encode("utf-8"))
+    assert ce_host_entry["stdin_utf8_bytes"] == ce_stdin_bytes
+    ce_tok_pair = count_verifiable_tokens(ce_stdin, encoding_name="o200k_base")
+    assert ce_tok_pair is not None
+    ce_stdin_tokens, _ = ce_tok_pair
+    assert ce_ep["rendered_prompt_delivered_bytes"] == ce_stdin_bytes
+    assert ce_ep["rendered_prompt_delivered_tokens"] == ce_stdin_tokens
+    assert ce_ep["rendered_prompt_delta_bytes"] == ce_stdin_bytes - ce_ep["rendered_prompt_baseline_bytes"]
+    assert ce_ep["rendered_prompt_delta_tokens"] == ce_stdin_tokens - ce_ep["rendered_prompt_baseline_tokens"]
+
+    ce_journal = json.loads(
+        turn_journal_path(
+            runtime, goal_id="loopx-turn-fixture", turn_key=ce_res["resume_turn_key"],
+        ).read_text(encoding="utf-8")
+    )
+    assert ce_journal["epoch_prefetch"]["rendered_prompt_delivered_bytes"] == ce_stdin_bytes
+    assert ce_journal["epoch_prefetch"]["rendered_prompt_delivered_tokens"] == ce_stdin_tokens
+    assert ce_journal["epoch_prefetch"]["rendered_prompt_delta_bytes"] == (
+        ce_stdin_bytes - ce_ep["rendered_prompt_baseline_bytes"]
+    )
+    assert ce_journal["epoch_prefetch"]["rendered_prompt_delta_tokens"] == (
+        ce_stdin_tokens - ce_ep["rendered_prompt_baseline_tokens"]
+    )
+    assert ce_journal["epoch_prefetch"]["amortized_net_savings_tokens"] == ce_ep["amortized_net_savings_tokens"]
+
+    ce_lane_dir = runtime.parent
+    c_replay, ce_replay = _invoke_cli(
+        ["--registry", str(registry), "--runtime-root", str(runtime)],
+        [
+            "turn",
+            "run-once",
+            "--goal-id",
+            "loopx-turn-fixture",
+            "--agent-id",
+            "codex-fixture",
+            "--resume-turn-key",
+            ce_res["resume_turn_key"],
+            "--host",
+            "generic-cli",
+            "--project",
+            str(project),
+            "--host-adapter-request-schema",
+            "loopx_turn_host_request_v1",
+            "--host-adapter-command-json",
+            json.dumps([sys.executable, str(ce_lane_dir / "raw_stdin_generic_host_runner.py")]),
+            "--validation-command-json",
+            json.dumps([sys.executable, str(ce_lane_dir / "validator.py")]),
+            "--epoch-prefetch-json",
+            json.dumps(counterexample_cfg),
+            "--no-global-sync",
+            "--execute",
+        ],
+    )
+    assert c_replay == 0, ce_replay
+    assert ce_replay["epoch_prefetch"]["replayed"] is True
+    assert ce_replay["epoch_prefetch"]["executed"] is False
+    assert ce_replay["epoch_prefetch"]["operator"] == "KeepRaw"
+    assert ce_replay["epoch_prefetch"]["rendered_prompt_delivered_bytes"] == ce_stdin_bytes
+    assert ce_replay["epoch_prefetch"]["rendered_prompt_delivered_tokens"] == ce_stdin_tokens
+    assert ce_replay["epoch_prefetch"]["rendered_prompt_delta_bytes"] == (
+        ce_stdin_bytes - ce_replay["epoch_prefetch"]["rendered_prompt_baseline_bytes"]
+    )
+    assert ce_replay["epoch_prefetch"]["rendered_prompt_delta_tokens"] == (
+        ce_stdin_tokens - ce_replay["epoch_prefetch"]["rendered_prompt_baseline_tokens"]
+    )
+    assert len(json.loads((ce_lane_dir / "raw_stdin_seen.json").read_text(encoding="utf-8"))) == 1
+
     # Confirm the exact same plan + capture + policy clears >= 3241 when gated for codex-cli!
     route = ["--registry", str(registry), "--runtime-root", str(runtime)]
     c_plan, plan_obj = _invoke_cli(
@@ -2915,5 +3009,7 @@ def test_unmeasurable_and_unsupported_hosts_fail_closed_to_keep_raw(tmp_path: Pa
     assert run_res["epoch_prefetch"]["fallback_reason"] == "host_input_unmeasurable"
     assert run_res["epoch_prefetch"]["bytes_saved"] == 0
     assert run_res["epoch_prefetch"]["round_trips_saved"] == 0
+    assert "rendered_prompt_delivered_bytes" not in run_res["epoch_prefetch"]
+    assert "rendered_prompt_delivered_tokens" not in run_res["epoch_prefetch"]
     assert len(seen_host_requests) == 1
     assert seen_host_requests[0]["epoch_prefetch"]["operator"] == "KeepRaw"

@@ -871,6 +871,13 @@ _PROMPT_GATE_AUDIT_FIELDS = (
     "tokenizer",
 )
 
+_DELIVERED_PROMPT_TELEMETRY_FIELDS = frozenset({
+    "rendered_prompt_delivered_bytes",
+    "rendered_prompt_delta_bytes",
+    "rendered_prompt_delivered_tokens",
+    "rendered_prompt_delta_tokens",
+})
+
 _HOST_WIRE_EXCLUDED_PREFETCH_FIELDS = frozenset({
     "potential_bytes_saved",
     "bytes_saved",
@@ -896,10 +903,19 @@ def strip_internal_epoch_prefetch_audit_fields(
 def _apply_prompt_gate_audit_fields(
     target: dict[str, Any],
     adjudicated: Mapping[str, Any],
+    *,
+    include_delivered_metrics: bool = True,
 ) -> None:
     for field in _PROMPT_GATE_AUDIT_FIELDS:
+        if not include_delivered_metrics and field in _DELIVERED_PROMPT_TELEMETRY_FIELDS:
+            continue
         if field in adjudicated and adjudicated[field] is not None:
             target[field] = adjudicated[field]
+
+
+def _clear_delivered_prompt_telemetry(payload: dict[str, Any]) -> None:
+    for field in _DELIVERED_PROMPT_TELEMETRY_FIELDS:
+        payload.pop(field, None)
 
 
 def _keep_raw_prefetch_payload(
@@ -933,15 +949,112 @@ def _keep_raw_prefetch_payload(
     }
     if rendered_baseline_bytes is not None:
         payload["rendered_prompt_baseline_bytes"] = rendered_baseline_bytes
+    if adjudicated is not None:
+        # Preserve threshold-gate audit fields and baseline metrics from adjudication,
+        # never rejected-candidate delivered measurements.
+        _apply_prompt_gate_audit_fields(payload, adjudicated, include_delivered_metrics=False)
     if rendered_delivered_bytes is not None:
         payload["rendered_prompt_delivered_bytes"] = rendered_delivered_bytes
         if rendered_baseline_bytes is not None:
             payload["rendered_prompt_delta_bytes"] = rendered_delivered_bytes - rendered_baseline_bytes
-    if adjudicated is not None:
-        _apply_prompt_gate_audit_fields(payload, adjudicated)
     updated = dict(request)
     updated["epoch_prefetch"] = payload
     return updated
+
+
+def _measure_and_finalize_keep_raw_payload(
+    request: Mapping[str, Any],
+    receipt: Mapping[str, Any],
+    *,
+    fallback_reason: str,
+    net_savings_bytes: int | None,
+    error_observation: str | None = None,
+    adjudicated: Mapping[str, Any] | None = None,
+    rendered_baseline_bytes: int | None = None,
+    rendered_baseline_tokens: int | None = None,
+    active_renderer: HostInputRenderer | None,
+    encoding_name: str,
+    token_counter: Callable[[str], int] | None,
+) -> dict[str, Any]:
+    """Construct the KeepRaw request first, then measure its actual delivered host input."""
+    baseline_bytes = rendered_baseline_bytes
+    baseline_tokens = rendered_baseline_tokens
+    if baseline_bytes is None and adjudicated is not None:
+        adj_bytes = adjudicated.get("rendered_prompt_baseline_bytes")
+        if isinstance(adj_bytes, int) and not isinstance(adj_bytes, bool):
+            baseline_bytes = adj_bytes
+    if baseline_tokens is None and adjudicated is not None:
+        adj_tokens = adjudicated.get("rendered_prompt_baseline_tokens")
+        if isinstance(adj_tokens, int) and not isinstance(adj_tokens, bool):
+            baseline_tokens = adj_tokens
+
+    if active_renderer is not None and (baseline_bytes is None or baseline_tokens is None):
+        raw_prompt = _safe_rendered_prompt(request, renderer=active_renderer)
+        if raw_prompt is not None:
+            if baseline_bytes is None:
+                baseline_bytes = len(raw_prompt.encode("utf-8"))
+            if baseline_tokens is None:
+                raw_counted = count_verifiable_tokens(
+                    raw_prompt,
+                    encoding_name=encoding_name,
+                    token_counter=token_counter,
+                )
+                if raw_counted is not None:
+                    baseline_tokens = raw_counted[0]
+
+    updated_keep = _keep_raw_prefetch_payload(
+        request,
+        receipt,
+        fallback_reason=fallback_reason,
+        net_savings_bytes=net_savings_bytes,
+        rendered_baseline_bytes=baseline_bytes,
+        rendered_delivered_bytes=None,
+        error_observation=error_observation,
+        adjudicated=adjudicated,
+    )
+    ep = updated_keep["epoch_prefetch"]
+    _clear_delivered_prompt_telemetry(ep)
+    if baseline_bytes is not None:
+        ep["rendered_prompt_baseline_bytes"] = baseline_bytes
+    if baseline_tokens is not None:
+        ep["rendered_prompt_baseline_tokens"] = baseline_tokens
+
+    keep_prompt = _safe_rendered_prompt(updated_keep, renderer=active_renderer)
+    for _ in range(3):
+        if keep_prompt is None:
+            _clear_delivered_prompt_telemetry(ep)
+            return updated_keep
+        keep_bytes = len(keep_prompt.encode("utf-8"))
+        ep["rendered_prompt_delivered_bytes"] = keep_bytes
+        if baseline_bytes is not None:
+            ep["rendered_prompt_delta_bytes"] = keep_bytes - baseline_bytes
+        else:
+            ep.pop("rendered_prompt_delta_bytes", None)
+        keep_counted = count_verifiable_tokens(
+            keep_prompt,
+            encoding_name=encoding_name,
+            token_counter=token_counter,
+        )
+        if keep_counted is not None:
+            keep_tokens, keep_tok_meta = keep_counted
+            ep["rendered_prompt_delivered_tokens"] = keep_tokens
+            if baseline_tokens is not None:
+                ep["rendered_prompt_delta_tokens"] = keep_tokens - baseline_tokens
+            else:
+                ep.pop("rendered_prompt_delta_tokens", None)
+            if "tokenizer" not in ep:
+                ep["tokenizer"] = keep_tok_meta
+        else:
+            ep.pop("rendered_prompt_delivered_tokens", None)
+            ep.pop("rendered_prompt_delta_tokens", None)
+
+        stabilized_prompt = _safe_rendered_prompt(updated_keep, renderer=active_renderer)
+        if stabilized_prompt == keep_prompt:
+            return updated_keep
+        keep_prompt = stabilized_prompt
+
+    _clear_delivered_prompt_telemetry(ep)
+    return updated_keep
 
 
 def _external_verified_baseline(
@@ -1070,25 +1183,15 @@ def apply_turn_epoch_prefetch_to_request(
         host_input_renderer=host_input_renderer,
     )
     if receipt.get("operator") != "EpochReset":
-        before_prompt = _safe_rendered_prompt(request, renderer=active_renderer)
-        keep_before_bytes = len(before_prompt.encode("utf-8")) if before_prompt is not None else None
-        updated_keep = _keep_raw_prefetch_payload(
+        return _measure_and_finalize_keep_raw_payload(
             request,
             receipt,
             fallback_reason=str(receipt.get("fallback_reason") or "command_failed"),
             net_savings_bytes=0,
-            rendered_baseline_bytes=keep_before_bytes,
-            rendered_delivered_bytes=None,
+            active_renderer=active_renderer,
+            encoding_name=encoding_name,
+            token_counter=token_counter,
         )
-        after_prompt = _safe_rendered_prompt(updated_keep, renderer=active_renderer)
-        if after_prompt is not None:
-            keep_after_bytes = len(after_prompt.encode("utf-8"))
-            updated_keep["epoch_prefetch"]["rendered_prompt_delivered_bytes"] = keep_after_bytes
-            if keep_before_bytes is not None:
-                updated_keep["epoch_prefetch"]["rendered_prompt_delta_bytes"] = (
-                    keep_after_bytes - keep_before_bytes
-                )
-        return updated_keep
 
     potential_saved = int(receipt.get("bytes_saved") or 0)
     epoch_payload: dict[str, Any] = {
@@ -1150,15 +1253,17 @@ def apply_turn_epoch_prefetch_to_request(
             host_input_measurable=host_input_measurable,
         )
         if adjudicated.get("operator") != "EpochReset":
-            return _keep_raw_prefetch_payload(
+            return _measure_and_finalize_keep_raw_payload(
                 request,
                 receipt,
                 fallback_reason=str(adjudicated.get("fallback_reason") or "negative_net_savings"),
                 net_savings_bytes=int(adjudicated.get("net_savings_bytes") or 0),
-                rendered_baseline_bytes=before_bytes,
-                rendered_delivered_bytes=after_bytes,
                 error_observation=str(adjudicated.get("error_observation") or ""),
                 adjudicated=adjudicated,
+                rendered_baseline_bytes=before_bytes,
+                active_renderer=active_renderer,
+                encoding_name=encoding_name,
+                token_counter=token_counter,
             )
         epoch_payload["bytes_saved"] = adjudicated["bytes_saved"]
         epoch_payload["net_savings_bytes"] = adjudicated["net_savings_bytes"]
@@ -1173,7 +1278,7 @@ def apply_turn_epoch_prefetch_to_request(
         epoch_prompt = final_prompt
 
     # Fail closed if rendered host output did not stabilize after updating bytes_saved.
-    fallback_adj, before_bytes, after_bytes = _adjudicate_candidate_prompt_gate(
+    fallback_adj, before_bytes, _after_bytes = _adjudicate_candidate_prompt_gate(
         policy_cfg=policy_cfg,
         encoding_name=encoding_name,
         token_counter=token_counter,
@@ -1186,15 +1291,17 @@ def apply_turn_epoch_prefetch_to_request(
         potential_saved=potential_saved,
         host_input_measurable=False,
     )
-    return _keep_raw_prefetch_payload(
+    return _measure_and_finalize_keep_raw_payload(
         request,
         receipt,
         fallback_reason=str(fallback_adj.get("fallback_reason") or "host_input_unmeasurable"),
         net_savings_bytes=int(fallback_adj.get("net_savings_bytes") or 0),
-        rendered_baseline_bytes=before_bytes,
-        rendered_delivered_bytes=after_bytes,
         error_observation=str(fallback_adj.get("error_observation") or ""),
         adjudicated=fallback_adj,
+        rendered_baseline_bytes=before_bytes,
+        active_renderer=active_renderer,
+        encoding_name=encoding_name,
+        token_counter=token_counter,
     )
 
 
@@ -1367,6 +1474,8 @@ def prepare_turn_epoch_context(
                 ):
                     if field in adjudicated:
                         prefetch_receipt[field] = adjudicated[field]
+                    elif field in _PROMPT_GATE_AUDIT_FIELDS:
+                        prefetch_receipt.pop(field, None)
     return prefetch_receipt, quiet_meta, updated_request
 
 
