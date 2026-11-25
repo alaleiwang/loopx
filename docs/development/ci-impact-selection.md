@@ -6,6 +6,21 @@ Every PR receives the same stable merge gate. The classifier reads the complete
 NUL-delimited Git diff at immutable base/head revisions; a PR title, label or
 author description cannot claim that runtime changes are “just UI”.
 
+For open PRs, `changes` verifies the complete published PR file inventory
+against the Git comparison before granting exemptions. It rechecks PR identity
+after reading all pages and allows base-branch advances that keep the same merge
+base. A confirmed difference or comparison change fails classification and
+therefore `merge-gate`. Unavailable or capped file data selects full
+qualification and records why. CI Maintenance runs the same verification from
+its pinned trusted workflow checkout using read-only GitHub access. Fork
+commits are fetched as Git objects for comparison.
+
+开放 PR 的 `changes` 先核对已发布的完整文件清单与 Git 比较，再决定能否免跑。
+分页结束后重新确认 PR 身份，目标分支推进但 merge base 一致时继续。确认清单
+或比较范围不一致会使分类失败，并阻止 `merge-gate`。文件数据不可用或达到 API
+上限时执行全量检查并记录原因。CI Maintenance 在固定的可信 workflow checkout
+运行同一核对，GitHub 权限仅为只读。Fork 提交以 Git 对象的形式用于比较。
+
 | Whole PR | Backend TS/lint/contracts | Full Python / Windows | Stage2c | Packaged Dashboard |
 | --- | --- | --- | --- | --- |
 | Existing Markdown-only documentation exemption | Skip | Skip | Skip | Not published by Frontstage Pages |
