@@ -1094,7 +1094,8 @@ def _validated_declared_feedback_runtime(
     raw_runtime = runtime_attestation.get("evaluation_protocol")
     if not isinstance(raw_runtime, Mapping):
         return None, ["evaluation_protocol_runtime_evidence_missing"]
-    run_id = _is_public_id(raw_runtime.get("run_id"))
+    raw_run_id = str(raw_runtime.get("run_id") or "")
+    run_id = _is_public_id(raw_run_id)
     admitted, started, ended = (
         raw_runtime.get(k)
         for k in ("policy_admitted_at_ms", "solver_started_at_ms", "solver_ended_at_ms")
@@ -1127,7 +1128,7 @@ def _validated_declared_feedback_runtime(
     )
     transport = _validated_feedback_transport(
         runtime_attestation.get("feedback_transport"),
-        run_id or "",
+        raw_run_id,
         len(submissions_by_id) if submissions_by_id is not None else 0,
         deliveries,
         bg_declared,
@@ -1145,12 +1146,7 @@ def _validated_declared_feedback_runtime(
         (transport is None, "evaluation_protocol_transport_invalid"),
     )
     failures = [code for failed, code in checks if failed]
-    if (
-        failures
-        or submissions_by_id is None
-        or deliveries is None
-        or bg_entries is None
-    ):
+    if failures or submissions_by_id is None or deliveries is None or bg_entries is None:
         return None, failures
     compact: dict[str, object] = {
         "feedback": "declared",

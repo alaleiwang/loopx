@@ -1164,6 +1164,76 @@ def test_declared_feedback_protocol_fails_closed_on_incomplete_evidence(
     assert expected_blocker in receipt["blockers"]
 
 
+@pytest.mark.parametrize(
+    ("run_id", "transport_run_id", "ack_count", "expected_blockers"),
+    [
+        ("run-protocol-1", "run-protocol-1", 1, []),
+        ("run-protocol-1", "run-protocol-1", 0, ["evaluation_protocol_transport_invalid"]),
+        ("invalid run id!", "invalid run id!", 1, ["evaluation_protocol_run_id_invalid"]),
+        ("", "", 1, ["evaluation_protocol_run_id_invalid"]),
+        (
+            "invalid run id!",
+            "different run id!",
+            1,
+            [
+                "evaluation_protocol_run_id_invalid",
+                "evaluation_protocol_transport_invalid",
+            ],
+        ),
+    ],
+)
+def test_declared_feedback_preserves_malformed_matching_run_id_blocker_parity(
+    tmp_path: Path,
+    run_id: str,
+    transport_run_id: str,
+    ack_count: int,
+    expected_blockers: list[str],
+) -> None:
+    trajectory = _trajectory()
+    policy = _declared_feedback_policy()
+    attestation = _declared_feedback_attestation(trajectory, policy)
+    attestation["evaluation_protocol"]["run_id"] = run_id
+    attestation["feedback_transport"]["run_id"] = transport_run_id
+    attestation["feedback_transport"]["ack_count"] = ack_count
+
+    receipt = build_benchmark_integrity_qualification(
+        trajectory=trajectory,
+        runtime_attestation=attestation,
+        policy=policy,
+    )
+    assert receipt["integrity_qualified"] is (not expected_blockers)
+    assert receipt["blockers"] == expected_blockers
+
+    paths = []
+    for name, value in (
+        ("trajectory", trajectory),
+        ("policy", policy),
+        ("attestation", attestation),
+    ):
+        path = tmp_path / f"{name}.json"
+        path.write_text(json.dumps(value), encoding="utf-8")
+        paths.append(path)
+    completed = run_source_cli(
+        [
+            "benchmark",
+            "integrity-qualification",
+            "--trajectory-json",
+            str(paths[0]),
+            "--policy-json",
+            str(paths[1]),
+            "--runtime-attestation-json",
+            str(paths[2]),
+            "--require-qualified",
+            "--format",
+            "json",
+        ],
+        check=False,
+    )
+    cli_receipt = json.loads(completed.stdout)
+    assert completed.returncode == (0 if not expected_blockers else 1)
+    assert cli_receipt == receipt
+
+
 def test_task_scoped_submission_environment_is_authorized_by_task_contract() -> None:
     private_task_token = "fixture-task-token-private-value"
     receipt = build_benchmark_integrity_qualification(
