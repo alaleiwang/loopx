@@ -2300,3 +2300,132 @@ def test_sync_global_rejects_malformed_project_collections(
 
     assert expected_error in payload["error"]
     assert target_path.read_bytes() == before
+
+
+@pytest.mark.parametrize(
+    ("source_kind", "failing_side", "expect_preserved"),
+    [
+        ("same-text", None, False),
+        ("same-text", "existing", False),
+        ("same-text", "incoming", False),
+        ("alias", None, False),
+        ("alias", "existing", True),
+        ("alias", "incoming", True),
+    ],
+)
+def test_sync_global_preserves_attention_on_one_sided_source_resolve_oserror(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    source_kind: str,
+    failing_side: str | None,
+    expect_preserved: bool,
+) -> None:
+    from loopx import global_registry as global_registry_module
+
+    real_workspace = tmp_path / "real_workspace"
+    (real_workspace / ".loopx").mkdir(parents=True)
+    (real_workspace / "ACTIVE_GOAL_STATE.md").write_text("# Atlas\n", encoding="utf-8")
+    alias_workspace = tmp_path / "alias_workspace"
+    alias_workspace.symlink_to(real_workspace, target_is_directory=True)
+
+    registry_path = real_workspace / ".loopx" / "registry.json"
+    alias_registry = alias_workspace / ".loopx" / "registry.json"
+    runtime_root = tmp_path / "runtime"
+    registry_path.write_text(
+        json.dumps(
+            {
+                "schema_version": "0.1",
+                "common_runtime_root": str(runtime_root),
+                "projects": [
+                    {
+                        "project_id": "atlas",
+                        "project_kind": "work",
+                        "knowledge_root": str(real_workspace.resolve()),
+                        "repository_bindings": [],
+                        "external_locator_bindings": [],
+                    }
+                ],
+                "goals": [
+                    {
+                        "id": "atlas-import",
+                        "project_id": "atlas",
+                        "domain": "project-registry-fixture",
+                        "status": "active",
+                        "repo": str(real_workspace.resolve()),
+                        "state_file": "ACTIVE_GOAL_STATE.md",
+                        "adapter": {"kind": "fixture", "status": "connected-read-only"},
+                        "objective": "Verify same-source attention preservation.",
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    source_before = registry_path.read_bytes()
+
+    base_args = [
+        "--format",
+        "json",
+        "--registry",
+        str(registry_path),
+        "--runtime-root",
+        str(runtime_root),
+        "sync-global",
+    ]
+    assert main(base_args) == 0
+    capsys.readouterr()
+
+    global_path = runtime_root / "registry.global.json"
+    seeded_global = json.loads(global_path.read_text(encoding="utf-8"))
+    seeded_global["goals"][0]["source_registry"] = (
+        str(alias_registry)
+        if source_kind == "alias"
+        else str(registry_path.resolve())
+    )
+    seeded_global["goals"][0]["waiting_on"] = "user_or_controller"
+    seeded_global["goals"][0]["recommended_action"] = "Confirm route before sync"
+    global_path.write_text(json.dumps(seeded_global), encoding="utf-8")
+
+    real_same_source = global_registry_module.same_source_registry
+    real_path_resolve = Path.resolve
+    observed_calls = 0
+
+    def same_source_with_fault(existing, incoming) -> bool:
+        nonlocal observed_calls
+        observed_calls += 1
+        resolve_attempt = 0
+
+        def flaky_resolve(self: Path, strict: bool = False) -> Path:
+            nonlocal resolve_attempt
+            resolve_attempt += 1
+            if (failing_side == "existing" and resolve_attempt == 1) or (
+                failing_side == "incoming" and resolve_attempt == 2
+            ):
+                raise OSError("synthetic resolve failure")
+            return real_path_resolve(self, strict=strict)
+
+        with monkeypatch.context() as scoped:
+            scoped.setattr(Path, "resolve", flaky_resolve)
+            return real_same_source(existing, incoming)
+
+    monkeypatch.setattr(
+        global_registry_module, "same_source_registry", same_source_with_fault
+    )
+
+    exit_code = main(base_args)
+    payload = json.loads(capsys.readouterr().out)
+
+    assert exit_code == 0
+    assert payload["ok"] is True
+    assert payload["route_collisions"] == []
+    assert registry_path.read_bytes() == source_before
+    assert observed_calls == 2
+
+    synced_goal = json.loads(global_path.read_text(encoding="utf-8"))["goals"][0]
+    if expect_preserved:
+        assert synced_goal["waiting_on"] == "user_or_controller"
+        assert synced_goal["recommended_action"] == "Confirm route before sync"
+    else:
+        assert "waiting_on" not in synced_goal
+        assert "recommended_action" not in synced_goal
