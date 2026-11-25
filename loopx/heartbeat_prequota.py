@@ -7,6 +7,10 @@ from .capabilities.issue_fix.pr_gate_reconcile import (
     reconcile_acknowledged_issue_fix_pr_reviews,
 )
 from .capabilities.turn_start import extend_turn_start_dispatch
+from .control_plane.capability_hooks import (
+    capability_hook_request_scope,
+    load_scoped_registry,
+)
 from .history import load_registry
 from .paths import resolve_runtime_root
 
@@ -47,10 +51,15 @@ def run_heartbeat_pre_quota(
             "write_count": 0,
         }
 
-    runtime = resolve_runtime_root(load_registry(registry_path), runtime_root_arg, registry_path=registry_path)
-    dispatch = extend_turn_start_dispatch({}, registry_path=registry_path, runtime_root=runtime,
-        goal_id=goal_id, agent_id=agent_id, available=None,
-        provider_options={"issue-fix": {"fetch_timeout_seconds": fetch_timeout_seconds}})
+    with capability_hook_request_scope():
+        runtime = resolve_runtime_root(
+            load_scoped_registry(registry_path, loader=load_registry),
+            runtime_root_arg,
+            registry_path=registry_path,
+        )
+        dispatch = extend_turn_start_dispatch({}, registry_path=registry_path, runtime_root=runtime,
+            goal_id=goal_id, agent_id=agent_id, available=None,
+            provider_options={"issue-fix": {"fetch_timeout_seconds": fetch_timeout_seconds}})
     # Keep the released command's compatibility projection. Observation itself
     # is registered and permission-resolved by the same lifecycle as execution.
     failed = next((row for row in dispatch.get("failures", [])
